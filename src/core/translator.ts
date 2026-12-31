@@ -6,6 +6,7 @@ import { SegmentCache } from '../utils/cache';
 import { DEFAULT_MODEL } from '../utils/config';
 import { describeLanguage } from '../utils/language';
 import { TokenUsage, calculateCost } from '../utils/pricing';
+import { hasSourceResidue } from './residue';
 import { CompactMarkup, compactMarkup, hasSameMarkup, hasSameMarkupExceptLineBreaks, restoreMarkup } from './markup';
 
 /** 1ページ・1言語ぶんの翻訳で共有する情報 */
@@ -14,10 +15,19 @@ interface TranslationJob {
   page: PageContext;
   /** テキストごとの種類。訳し方の手がかりとして項目に添える */
   kinds: Map<string, string>;
-  /** 改行の数だけが原文と違う訳。再試行しても正確な訳を得られなかったときに使う */
-  nearMisses: Map<string, string>;
+  /** 小さな問題がある訳のうち、最もよいもの。再試行しても問題のない訳を得られなかったときに使う */
+  nearMisses: Map<string, NearMiss>;
   tokensUsed: number;
 }
+
+interface NearMiss {
+  text: string;
+  /** 小さいほどよい */
+  penalty: number;
+}
+
+const LINE_BREAK_PENALTY = 1;
+const RESIDUE_PENALTY = 2;
 
 interface TranslationItem {
   id: number;
@@ -49,6 +59,10 @@ function describeKind(key: string): string {
   if (key.startsWith('__JSON_LD_')) return 'structured data';
   return 'text';
 }
+
+const RETRY_NOTE = 'Your previous translations of these items were rejected, because a tag was missing or added, '
+  + 'or because words of the source language were left in the text. Keep exactly the same tags, '
+  + 'and translate or transliterate every word.\n\n';
 
 const RESPONSE_FORMAT = {
   type: 'json_schema' as const,
@@ -145,6 +159,7 @@ export class Translator {
     job: TranslationJob
   ): Promise<Map<string, string>> {
     const result = new Map<string, string>();
+    let isRetryOfRejected = false;
 
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
       const pending = texts.filter(text => !result.has(text));
@@ -152,8 +167,9 @@ export class Translator {
       if (this.fatalError) throw this.fatalError;
 
       try {
-        const received = await this.requestTranslations(pending, job);
+        const received = await this.requestTranslations(pending, job, isRetryOfRejected);
         received.forEach((translation, text) => result.set(text, translation));
+        isRetryOfRejected = true;
       } catch (error: any) {
         if (error instanceof TruncatedOutputError && pending.length > 1) {
           const middle = Math.ceil(pending.length / 2);
@@ -177,7 +193,7 @@ export class Translator {
     }
 
     for (const text of texts) {
-      const nearMiss = job.nearMisses.get(text);
+      const nearMiss = job.nearMisses.get(text)?.text;
       if (!result.has(text) && nearMiss) result.set(text, nearMiss);
     }
     return result;
@@ -186,7 +202,8 @@ export class Translator {
   /** 1回分のAPI呼び出し。idで対応づけ、欠落やタグの過不足がある訳は含めない */
   private async requestTranslations(
     texts: string[],
-    job: TranslationJob
+    job: TranslationJob,
+    isRetryOfRejected: boolean
   ): Promise<Map<string, string>> {
     const sources = texts.map(text => toSourceText(text, job.kinds.get(text) ?? BODY, job.page));
     const items = sources.map(({ kind, text }, id) => ({ id, kind, text }));
@@ -197,7 +214,7 @@ export class Translator {
         { role: 'system', content: this.buildSystemPrompt(job) },
         {
           role: 'user',
-          content: `Translate the "text" of the following ${items.length} items to ${describeLanguage(job.targetLanguage)}:\n${JSON.stringify(items, null, 2)}`,
+          content: `${isRetryOfRejected ? RETRY_NOTE : ''}Translate the "text" of the following ${items.length} items to ${describeLanguage(job.targetLanguage)}:\n${JSON.stringify(items, null, 2)}`,
         },
       ],
       response_format: RESPONSE_FORMAT,
@@ -229,11 +246,16 @@ export class Translator {
       if (received.filter(item => item.id === id).length > 1) continue;
       const source = sources[id];
       if (!source || !text) continue;
-      if (source.kind === BODY && !hasSameMarkup(text, source.text)) {
-        if (hasSameMarkupExceptLineBreaks(text, source.text)) job.nearMisses.set(source.original, text);
-        continue;
+      const isMarkupExact = source.kind !== BODY || hasSameMarkup(text, source.text);
+      if (!isMarkupExact && !hasSameMarkupExceptLineBreaks(text, source.text)) continue;
+
+      const penalty = (isMarkupExact ? 0 : LINE_BREAK_PENALTY)
+        + (hasSourceResidue(text, job.targetLanguage) ? RESIDUE_PENALTY : 0);
+      if (penalty === 0) {
+        result.set(source.original, text);
+      } else if (penalty < (job.nearMisses.get(source.original)?.penalty ?? Infinity)) {
+        job.nearMisses.set(source.original, { text, penalty });
       }
-      result.set(source.original, text);
     }
     return result;
   }

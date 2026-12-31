@@ -3,6 +3,7 @@ import { renameSync } from 'fs';
 import * as fs from 'fs-extra';
 import * as path from 'path';
 import { TranslatorConfig } from '../types';
+import { hasSourceResidue } from '../core/residue';
 import { DEFAULT_MODEL } from './config';
 
 // プロンプトを変えて訳が変わるときに上げる
@@ -16,6 +17,8 @@ interface CachedSegment {
   text: string;
   /** 最後に使った日（1970-01-01からの日数） */
   usedOn: number;
+  /** 訳し直しても原文の文字が残ったため、承知のうえで採用した訳 */
+  residueAccepted?: boolean;
 }
 
 /**
@@ -57,6 +60,8 @@ export class SegmentCache {
     const key = this.createKey(language, kind, text, sourceLanguage);
     const segment = segments.get(key);
     if (!segment) return undefined;
+    // 混入の検査がなかった版（0.3.0）で保存した訳は、一度だけ訳し直す
+    if (!segment.residueAccepted && hasSourceResidue(segment.text, language)) return undefined;
     if (segment.usedOn !== this.today) {
       segments.set(key, { ...segment, usedOn: this.today });
       this.changedLanguages.add(language);
@@ -66,7 +71,11 @@ export class SegmentCache {
 
   set(language: string, kind: string, text: string, translation: string, sourceLanguage?: string): void {
     if (!this.enabled) return;
-    this.load(language).set(this.createKey(language, kind, text, sourceLanguage), { text: translation, usedOn: this.today });
+    this.load(language).set(this.createKey(language, kind, text, sourceLanguage), {
+      text: translation,
+      usedOn: this.today,
+      ...(hasSourceResidue(translation, language) ? { residueAccepted: true } : {}),
+    });
     this.changedLanguages.add(language);
   }
 

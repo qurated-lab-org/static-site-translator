@@ -140,6 +140,8 @@ In CI, restore and save this directory between runs.
 
 The command exits with code 1 if any page could not be translated, for example because of an invalid API key or an exhausted credit balance. The remaining pages are still written. Text that could not be translated within a page is left in the original language and reported as a warning.
 
+Translations that lost a tag or still contain words of the source language are retried automatically. For names, license numbers and other terms that must not vary, use the glossary.
+
 ## Advanced Usage
 
 ### Glossary Management
