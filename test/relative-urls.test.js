@@ -47,9 +47,78 @@ test('画像・CSS・スクリプトなどの相対パスは原文側を指す',
   assert.equal($('head > style').html(), 'a{background:url(../../g.png)}');
 });
 
-test('baseタグがあれば、相対パスの基準は変わらないので書き換えない', async () => {
-  const out = await processPage(wrap('<img src="a.png"><a href="g.pdf">文</a>', '<base href="/">'));
-  assert.ok(out.includes('src="a.png"') && out.includes('href="g.pdf"'));
+// ページの位置・<base>・公開場所・リンクの書き方の全組み合わせで、ブラウザが解決するURLを照合する
+const PAGES = ['index.html', 'about.html', 'docs/index.html', 'docs/a/b.html', '日本 語/index.html'];
+const BASES = [undefined, './', '../', '/', '/docs/', 'https://ex.com/', 'https://ex.com/docs/x.html'];
+const HREFS = [
+  'about.html', './', '../', 'a/', '../about/?q=1#h', 'g.pdf?v=1', '../private/x.html', 'private/', '../fr/',
+  '/about/', '/g.pdf', '/private/', '/日本 語/private/', '/%E6%97%A5%E6%9C%AC%20%E8%AA%9E/private/', '#top', 'https://o.com/x/',
+];
+const IGNORE = ['private/**', 'docs/private/**', '日本 語/private/**'];
+
+/** サイト直下より上へ出る相対リンクか。公開場所によって行き先が変わり、正解を決められない */
+function escapesRoot(page, base, href) {
+  if (/^(\/|https?:)/.test(href)) return false;
+  const pageUrl = `https://ex.com/ROOT/${page}`;
+  const documentUrl = base === undefined ? pageUrl : new URL(base.replace(/^(https:\/\/ex\.com)?\//, '/ROOT/'), pageUrl);
+  return !new URL(href, documentUrl).pathname.startsWith('/ROOT/');
+}
+
+for (const root of ['', '/site']) {
+  test(`リンクと画像は、どの組み合わせでも正しいURLに解決される（公開場所: ${root || '/'}）`, async () => {
+    const origin = 'https://ex.com';
+    let checked = 0;
+    for (const page of PAGES) {
+      for (const base of BASES) {
+        const baseHref = base?.replace(/^(https:\/\/ex\.com)?\//, (_, host = '') => `${host}${root}/`);
+        const hrefs = HREFS.map(h => (h.startsWith('/') ? root + h : h));
+        const html = wrap(
+          hrefs.map(h => `<a href="${h}">文</a>`).join('') + '<img src="i.png"><img src="../i.png"><img src="/i.png">',
+          baseHref === undefined ? '' : `<base href="${baseHref}">`);
+        const out = await processPage(html, { page, config: { ignorePaths: IGNORE, seo: { baseUrl: origin + root } } });
+        const open = (source, url) => {
+          const $ = cheerio.load(source);
+          const documentUrl = new URL($('base').attr('href') ?? url, url);
+          return {
+            links: $('a').toArray().map(e => new URL(e.attribs.href, documentUrl)),
+            images: $('img').toArray().map(e => new URL(e.attribs.src, documentUrl).href),
+          };
+        };
+        const before = open(html, `${origin}${root}/${page}`);
+        const after = open(out, `${origin}${root}/en/${page}`);
+        assert.deepEqual(after.images, before.images, `画像 page=${page} base=${baseHref}`);
+        before.links.forEach((url, index) => {
+          const path = decodeURI(url.pathname);
+          const inSite = url.origin === origin && path.startsWith(`${root}/`);
+          const sitePath = path.slice(root.length);
+          const translated = inSite && !/\.pdf$|^\/fr\/|(^|\/)private\//.test(sitePath);
+          const isIgnoredElsewhere = /private\//.test(sitePath) && !/^\/(docs\/|日本 語\/)?private\//.test(sitePath);
+          if (isIgnoredElsewhere) return; // ignorePathsの対象ではない場所のprivate
+          if (!root && escapesRoot(page, base, hrefs[index])) return;
+          const expected = translated ? `${origin}${root}/en${url.pathname.slice(root.length)}${url.search}${url.hash}` : url.href;
+          assert.equal(after.links[index].href, expected, `page=${page} base=${baseHref} href=${hrefs[index]}`);
+          checked++;
+        });
+      }
+    }
+    assert.ok(checked > 400, `照合した件数 ${checked}`);
+  });
+}
+
+test('data URLの混ざったsrcsetや、大文字のURL()も直す', async () => {
+  const out = await processPage(wrap(
+    '<img srcset="data:image/svg+xml,%3Csvg,x 1x, img/b.png 2x"><img srcset="a.png 1x,b.png 2x"><img srcset="a.png, b.png 2x"><i style="background:URL(c.png)"></i>'));
+  const $ = cheerio.load(out);
+  assert.deepEqual($('img').toArray().map(e => e.attribs.srcset),
+    ['data:image/svg+xml,%3Csvg,x 1x, ../img/b.png 2x', '../a.png 1x, ../b.png 2x', '../a.png, ../b.png 2x']);
+  assert.equal($('i').attr('style'), 'background:URL(../c.png)');
+});
+
+test('headのdata-no-translateでは、中のRSCペイロードを変更しない', async () => {
+  const script = '<script>self.__next_f.push([1,"1:{\\"t\\":\\"日本語\\"}\\n"])</script>';
+  const out = await processPage(`<html lang="ja"><head data-no-translate>${script}</head><body>${script}<p>文</p></body></html>`);
+  assert.ok(out.includes(`<head data-no-translate="">${script}`));
+  assert.ok(out.includes('TR'));
 });
 
 test('headのdata-no-translateでも、canonicalとhreflangは更新する', async () => {

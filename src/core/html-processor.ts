@@ -221,7 +221,11 @@ export class HtmlProcessor {
     }
 
     // スクリプトやアイコンを保護する前に、その中の参照も含めて直す
-    rebaseRelativeUrls($, pagePath, sitePath => this.isRewritablePath(sitePath));
+    rebaseRelativeUrls($, {
+      pagePath,
+      siteRoot: this.baseUrl ? new URL(this.baseUrl).pathname.replace(/\/$/, '') : '',
+      isTranslatedPage: sitePath => this.isRewritablePath(sitePath),
+    });
 
     // Must run before scripts are protected
     this.extractJsonLd($, translatable, mapping);
@@ -234,7 +238,7 @@ export class HtmlProcessor {
         if ($elem.attr('data-json-ld') !== undefined) return;
         const content = $elem.html() || '';
         // RSC payload scripts need special handling - mark them but don't protect yet
-        if (content.includes('self.__next_f.push')) {
+        if (content.includes('self.__next_f.push') && $elem.closest('[data-no-translate]').length === 0) {
           $elem.attr('data-rsc-payload', 'true');
           return; // skip placeholder for now
         }
@@ -873,7 +877,13 @@ export class HtmlProcessor {
 
   /** ignorePathsで翻訳対象から外したページは、言語別のURLに存在しない */
   private isIgnoredPage(pathname: string): boolean {
-    const page = pathname.replace(/^\/|\/$/g, '');
+    // ignorePaths はファイル名と照合するので、URLのエンコードを戻す
+    let page = pathname.replace(/^\/|\/$/g, '');
+    try {
+      page = decodeURI(page);
+    } catch {
+      // デコードできない % はそのまま扱う
+    }
     const candidates = [page, `${page}.html`, page ? `${page}/index.html` : 'index.html'];
     return (this.config.ignorePaths ?? []).some(pattern =>
       candidates.some(candidate => minimatch(candidate, pattern, { dot: true })));
