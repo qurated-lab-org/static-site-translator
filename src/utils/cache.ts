@@ -5,7 +5,7 @@ import { TranslatorConfig } from '../types';
 import { DEFAULT_MODEL } from './config';
 
 // プロンプトを変えて訳が変わるときに上げる
-const CACHE_VERSION = 4;
+const CACHE_VERSION = 5;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MAX_UNUSED_DAYS = 90;
 // 0.1.x がページ単位で保存していたファイル

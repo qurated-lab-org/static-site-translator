@@ -68,7 +68,13 @@ test('data-translateは全体を1単位で翻訳し、目印を残さない', as
   assert.equal(out, '<div><p>TR</p><p>TR</p></div><p>TR<span>TR</span></p>');
 });
 
+test('保護したコードの文字だけを手がかりとして返す', async () => {
+  const { page } = await extract(wrap('<p><svg><title>絵</title></svg><code>LINE</code>から</p><script>x</script>'));
+  assert.deepEqual(Array.from(page.placeholders.values()), ['LINE']);
+});
+
 test('ページの題名と説明を文脈として返す', async () => {
   const { page } = await extract(wrap('<p>文</p>', '<title>題名</title><meta name="description" content="説明">'));
-  assert.deepEqual(page, { title: '題名', description: '説明' });
+  assert.equal(page.title, '題名');
+  assert.equal(page.description, '説明');
 });

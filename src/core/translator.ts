@@ -5,7 +5,7 @@ import { SegmentCache } from '../utils/cache';
 import { DEFAULT_MODEL } from '../utils/config';
 import { describeLanguage } from '../utils/language';
 import { TokenUsage, calculateCost } from '../utils/pricing';
-import { compactMarkup, hasSameMarkup, restoreMarkup } from './markup';
+import { CompactMarkup, compactMarkup, hasSameMarkup, restoreMarkup } from './markup';
 
 /** 1ページ・1言語ぶんの翻訳で共有する情報 */
 interface TranslationJob {
@@ -81,6 +81,17 @@ export function collectKinds(mapping: Map<string, string>): Map<string, string> 
   return kinds;
 }
 
+export interface SourceText extends CompactMarkup {
+  original: string;
+  kind: string;
+}
+
+/** 送信とキャッシュに使う形に変換する。題名や属性値は素のテキストなので、< があってもタグとして扱わない */
+export function toSourceText(original: string, kind: string, page: PageContext): SourceText {
+  const compact = kind === BODY ? compactMarkup(original, page.placeholders) : { text: original, tags: [] };
+  return { original, kind, ...compact };
+}
+
 const isRetryable = (error: any): boolean =>
   !NON_RETRYABLE_STATUS.includes(error?.status) && error?.type !== 'insufficient_quota';
 
@@ -149,11 +160,7 @@ export class Translator {
     texts: string[],
     job: TranslationJob
   ): Promise<Map<string, string>> {
-    const sources = texts.map(text => {
-      const kind = job.kinds.get(text) ?? BODY;
-      // 題名や属性値は素のテキストなので、< があってもタグとして扱わない
-      return { original: text, kind, ...(kind === BODY ? compactMarkup(text) : { text, tags: [] }) };
-    });
+    const sources = texts.map(text => toSourceText(text, job.kinds.get(text) ?? BODY, job.page));
     const items = sources.map(({ kind, text }, id) => ({ id, kind, text }));
 
     const response = await this.openai.chat.completions.create({
@@ -193,6 +200,7 @@ export class Translator {
       if (!source || !text) continue;
       if (source.kind === BODY && !hasSameMarkup(text, source.text)) continue;
       result.set(source.original, restoreMarkup(text, source.tags));
+      this.cache?.set(job.targetLanguage, source.kind, source.text, text);
     }
     return result;
   }
@@ -228,7 +236,7 @@ export class Translator {
 
 # Markup
 - Items of kind "body" are HTML. Keep every tag exactly as it is, including attributes such as x="0", and put it around the corresponding words. Tags may move when the word order changes, but never add or remove one
-- Comments like <!--__SKIP_PLACEHOLDER_0__--> stand for icons or code. Keep every one of them at the corresponding position
+- <ph x="0">...</ph> stands for an icon (empty) or protected text such as code. Read its content as part of the sentence, write natural grammar and spacing around it, and keep the element and its content unchanged
 - Keep HTML entities such as &amp; and &lt; escaped
 
 # Output
@@ -247,7 +255,9 @@ ${this.buildGlossaryPrompt(job.targetLanguage)}${this.buildPagePrompt(job.page)}
     const translated = new Map<string, string>();
     const pending: string[] = [];
     for (const text of new Set(texts)) {
-      const known = glossary?.[text] || this.cache?.get(targetLanguage, job.kinds.get(text) ?? BODY, text);
+      const source = toSourceText(text, job.kinds.get(text) ?? BODY, page);
+      const cached = this.cache?.get(targetLanguage, source.kind, source.text);
+      const known = glossary?.[text] || (cached && restoreMarkup(cached, source.tags));
       if (known) translated.set(text, known);
       else pending.push(text);
     }
@@ -265,10 +275,7 @@ ${this.buildGlossaryPrompt(job.targetLanguage)}${this.buildPagePrompt(job.page)}
       batches.map((batch) =>
         batchLimit(async () => {
           const part = await this.translateBatch(batch, job);
-          part.forEach((translation, text) => {
-            translated.set(text, translation);
-            this.cache?.set(targetLanguage, job.kinds.get(text) ?? BODY, text, translation);
-          });
+          part.forEach((translation, text) => translated.set(text, translation));
         })
       )
     );

@@ -30,6 +30,8 @@ export interface TranslatorConfig {
 export interface PageContext {
   title?: string;
   description?: string;
+  /** 保護したコードなどの中の文字（プレースホルダー → 文字） */
+  placeholders?: ReadonlyMap<string, string>;
 }
 
 export interface FileTranslationResult {

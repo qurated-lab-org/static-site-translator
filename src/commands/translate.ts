@@ -9,7 +9,7 @@ import { TranslatorConfig, FileTranslationResult, TranslationStats } from '../ty
 import { getModelWarning, loadConfig } from '../utils/config';
 import { SegmentCache } from '../utils/cache';
 import { calculateCost, estimateUsage, formatCost } from '../utils/pricing';
-import { Translator, collectKinds } from '../core/translator';
+import { Translator, collectKinds, toSourceText } from '../core/translator';
 import { HtmlProcessor } from '../core/html-processor';
 
 type ExtractedContent = Awaited<ReturnType<HtmlProcessor['extractTranslatableContent']>>;
@@ -228,12 +228,13 @@ async function performDryRun(
 
   for (const htmlFile of htmlFiles) {
     const html = await fs.readFile(path.join(sourceDir, htmlFile), 'utf-8');
-    const { mapping } = await new HtmlProcessor(config).extractTranslatableContent(html);
+    const { mapping, page: context } = await new HtmlProcessor(config).extractTranslatableContent(html);
     const kinds = Array.from(collectKinds(mapping));
     for (const language of config.targetLanguages) {
-      const pending = kinds.filter(([text, kind]) => {
+      const pending = kinds.filter(([original, kind]) => {
+        const { text } = toSourceText(original, kind, context);
         const id = JSON.stringify([language, kind, text]);
-        if (known.has(id) || config.glossary?.[language]?.[text] || cache.get(language, kind, text)) return false;
+        if (known.has(id) || config.glossary?.[language]?.[original] || cache.get(language, kind, text)) return false;
         known.add(id);
         return true;
       });

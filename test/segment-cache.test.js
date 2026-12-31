@@ -100,3 +100,21 @@ test('翻訳済みの文と、用語集に完全一致する文はAPIに送ら�
   assert.deepEqual(Object.values(translations), ['T(甲)', 'T(乙)', 'Book']);
   assert.deepEqual(untranslated, []);
 });
+
+test('リンク先や保護部分の番号だけが違う文は、訳を使い回す', async () => {
+  const config = { openaiApiKey: 'x', openaiModel: 'm1', targetLanguages: ['en'], cache: { enabled: true, directory: tmp() } };
+  const cache = new SegmentCache(config);
+  cache.initialize();
+  const translator = new Translator(config, cache);
+  let calls = 0;
+  translator.openai = { chat: { completions: { create: async req => {
+    calls++;
+    const user = req.messages[1].content;
+    const items = JSON.parse(user.slice(user.indexOf('[')));
+    return { choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ translations: items.map(i => ({ id: i.id, text: i.text.replace('連絡', 'Contact') })) }) } }] };
+  } } } };
+  const run = async text => (await translator.translateTexts([text], 'en', new Map([['__BLOCK_0__', text]]))).translations.__BLOCK_0__;
+  await run('<!--__SKIP_PLACEHOLDER_1__--><a href="/a">連絡</a>');
+  assert.equal(await run('<!--__SKIP_PLACEHOLDER_9__--><a href="/b">連絡</a>'), '<!--__SKIP_PLACEHOLDER_9__--><a href="/b">Contact</a>');
+  assert.equal(calls, 1);
+});

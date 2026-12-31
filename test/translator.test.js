@@ -47,11 +47,23 @@ test('最後まで欠けた項目は原文のままにして報告する', async
   assert.deepEqual(untranslated, ['二']);
 });
 
-test('プレースホルダーが消えた訳は採用しない', async () => {
-  const mark = '<!--__SKIP_PLACEHOLDER_0__-->';
-  const { translator } = setup((items, n) => ({ items: items.map(i => ({ id: i.id, text: (n === 1 ? '' : mark) + 'Settings' })) }));
+test('保護部分が消えた訳や、アイコンの中に文字を入れた訳は採用しない', async () => {
+  const mark = '<!--__SKIP_PLACEHOLDER_7__-->';
+  const replies = ['Settings', '<ph x="0">Settings</ph>', '<ph x="0"></ph>Settings'];
+  const { translator, requests } = setup((items, n) => ({ items: items.map(i => ({ id: i.id, text: replies[n - 1] })) }));
   const { translations } = await run(translator, [mark + '設定']);
   assert.deepEqual(Object.values(translations), [mark + 'Settings']);
+  assert.equal(requests.length, 3);
+});
+
+test('保護したコードの中身を伝え、訳文では元の要素に戻す', async () => {
+  const mark = '<!--__SKIP_PLACEHOLDER_3__-->';
+  const { translator, requests } = setup(items => ({ items: items.map(i => ({ id: i.id, text: 'Book via <ph x="0">LINE</ph>.' })) }));
+  const text = `ご予約は${mark}から`;
+  const { translations } = await translator.translateTexts([text], 'en', new Map([['__BLOCK_0__', text]]),
+    { placeholders: new Map([[mark, 'LINE']]) });
+  assert.ok(requests[0].messages[1].content.includes('LINE'));
+  assert.equal(translations.__BLOCK_0__, `Book via ${mark}.`);
 });
 
 test('出力が途中で切れたら分割して翻訳する', async () => {

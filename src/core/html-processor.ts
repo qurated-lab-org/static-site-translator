@@ -40,6 +40,17 @@ export class HtmlProcessor {
     return placeholder;
   }
 
+  /** 訳すときの手がかりになる、保護部分の中の文字を集める（スクリプトやアイコンは除く） */
+  private collectPlaceholderTexts($: cheerio.CheerioAPI): Map<string, string> {
+    const texts = new Map<string, string>();
+    for (const [placeholder, original] of this.placeholderMap) {
+      if (/^<(script|style|svg|pre)\b/i.test(original)) continue;
+      const text = $(original).text().trim();
+      if (text) texts.set(placeholder, text);
+    }
+    return texts;
+  }
+
   // 保護した要素の中に別の保護要素が入れ子になる場合があるため、再帰的に復元する
   private restorePlaceholders(content: string): string {
     return content.replace(/<!--__SKIP_PLACEHOLDER_\d+__-->/g, placeholder => {
@@ -334,7 +345,7 @@ export class HtmlProcessor {
     // Return processed HTML with placeholders
     const processedHtml = $.html();
 
-    return { translatable, mapping, processedHtml, page: { title, description: metaDescription } };
+    return { translatable, mapping, processedHtml, page: { title, description: metaDescription, placeholders: this.collectPlaceholderTexts($) } };
   }
 
   /** 翻訳する文字列を登録し、適用時に見分けられるよう <script> に印を付ける */
