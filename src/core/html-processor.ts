@@ -26,6 +26,8 @@ export class HtmlProcessor {
   private dynamicTexts: Map<string, string>;
   // 処理中のページの原文の言語（設定が無ければHTMLから判定）
   private pageSourceLanguage: string | undefined;
+  // <html data-no-translate> のページは、元のHTMLをそのまま出力する
+  private excludedPage: string | undefined;
 
   constructor(config: TranslatorConfig) {
     this.config = config;
@@ -181,9 +183,8 @@ export class HtmlProcessor {
   private protectNoTranslateElements($: cheerio.CheerioAPI): void {
     $('[data-no-translate]').each((_, elem) => {
       const $elem = $(elem);
-      // 文書の骨組みを置き換えると、再パース時に補われて二重になる。<html> は抽出後にまとめて対象外にする
-      if ($elem.is('html')) return;
-      if ($elem.is('body')) {
+      // 文書の骨組みを置き換えると、再パース時に補われて二重になるため、中身だけを保護する
+      if ($elem.is('head,body')) {
         $elem.html(this.createPlaceholder($elem.html() ?? ''));
         return;
       }
@@ -210,6 +211,11 @@ export class HtmlProcessor {
     this.dynamicTexts.clear();
     this.pageSourceLanguage = this.config.sourceLanguage
       || detectLanguage($('html').attr('lang'), $('body').clone().find('script,style').remove().end().text());
+
+    this.excludedPage = $('html').is('[data-no-translate]') ? html : undefined;
+    if (this.excludedPage !== undefined) {
+      return { translatable, mapping, processedHtml: html, page: {} };
+    }
 
     // Must run before scripts are protected
     this.extractJsonLd($, translatable, mapping);
@@ -351,12 +357,6 @@ export class HtmlProcessor {
     // Extract texts from data-translate-dynamic elements for runtime translation map
     this.extractDynamicTranslations($, translatable, mapping);
 
-    // ページ全体が対象外なら、何も翻訳しない
-    if ($('html').is('[data-no-translate]')) {
-      translatable.length = 0;
-      mapping.clear();
-    }
-
     const page: PageContext = {
       title,
       description: metaDescription,
@@ -409,7 +409,7 @@ export class HtmlProcessor {
     for (const { name, selector } of TRANSLATABLE_ATTRIBUTES) {
       $(selector).each((_, elem) => {
         const value = $(elem).attr(name) ?? '';
-        if (!hasLetters(value)) return;
+        if (!hasLetters(value) || $(elem).is('[data-no-translate]')) return;
         const key = `__ATTR_${translatable.length}__`;
         translatable.push(value);
         mapping.set(key, value);
@@ -450,6 +450,8 @@ export class HtmlProcessor {
     targetLanguage: string,
     pagePath: string
   ): Promise<string> {
+    if (this.excludedPage !== undefined) return this.excludedPage;
+
     const $ = cheerio.load(processedHtml, { decodeEntities: false } as any);
 
     // Apply title translation
@@ -804,7 +806,7 @@ export class HtmlProcessor {
 
     // Rewrite og:url meta tag
     const ogUrl = $('meta[property="og:url"]').attr('content');
-    if (ogUrl && baseUrl && ogUrl.startsWith(baseUrl)) {
+    if (ogUrl && baseUrl && URL.canParse(ogUrl) && new URL(ogUrl).origin === new URL(baseUrl).origin) {
       $('meta[property="og:url"]').attr('content', this.localizeHref(ogUrl, prefix));
     } else if (ogUrl) {
       try {
@@ -822,13 +824,25 @@ export class HtmlProcessor {
   /** 自サイトのページへのリンクなら、サイトの起点の直後に言語プレフィックスを入れる */
   private localizeHref(href: string, prefix: string): string {
     const { baseUrl } = this;
-    const basePath = baseUrl ? new URL(baseUrl).pathname.replace(/\/$/, '') : '';
-    const root = [baseUrl, basePath].find(candidate => candidate && /^([/?#]|$)/.test(href.slice(candidate.length))
-      && href.startsWith(candidate)) ?? '';
+    if (!baseUrl) return this.isRewritablePath(href) ? prefix + href : href;
+
+    const base = new URL(baseUrl);
+    const basePath = base.pathname.replace(/\/$/, '');
+    let path = href;
+    let root = basePath;
+    if (/^(https?:)?\/\//i.test(href)) {
+      // 既定のポート番号や大文字小文字など、表記の違いをそろえて比べる
+      if (!URL.canParse(href, base)) return href;
+      const url = new URL(href, base);
+      if (url.origin !== base.origin) return href;
+      path = `${url.pathname}${url.search}${url.hash}`;
+      root = `${base.origin}${basePath}`;
+    }
     // サブフォルダで公開しているとき、その外へのリンクは別のサイトとみなす
-    if (!root && basePath) return href;
-    const rest = href.slice(root.length);
-    const sitePath = root && !rest.startsWith('/') ? `/${rest}` : rest;
+    if (!path.startsWith(basePath) || !/^([/?#]|$)/.test(path.slice(basePath.length))) return href;
+    const rest = path.slice(basePath.length);
+    if (basePath === '' && !rest.startsWith('/')) return href;
+    const sitePath = rest.startsWith('/') ? rest : `/${rest}`;
     return this.isRewritablePath(sitePath) ? `${root}${prefix}${sitePath}` : href;
   }
 
