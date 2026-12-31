@@ -68,7 +68,7 @@ function createTranslator(config = {}, onCall = () => {}) {
     const call = sent.length;
     await new Promise(resolve => setTimeout(resolve, 10));
     onCall(call);
-    return { choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ translations: items.map(i => ({ id: i.id, text: `${i.text}#${call}` })) }) } }] };
+    return { choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ translations: items.map(i => ({ id: i.id, text: `${i.text.replace(/[ぁ-んァ-ヶ一-龠]+/g, 'X')}#${call}` })) }) } }] };
   } } } };
   const run = (texts, page) => translator.translateTexts(texts, 'fr', new Map(texts.map((t, i) => [`__BLOCK_${i}__`, t])), page);
   return { run, sent };
@@ -98,7 +98,7 @@ test('先に送ったページが失敗しても、待っていたページは�
   });
   const [a, b] = await Promise.allSettled([run(['共通']), run(['共通'])]);
   assert.equal(a.status, 'rejected');
-  assert.equal(b.value.translations.__BLOCK_0__, '共通#2');
+  assert.equal(b.value.translations.__BLOCK_0__, 'X#2');
 });
 
 test('翻訳先に含めない言語のURLは、ignorePathsで除外できる', async () => {
