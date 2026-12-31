@@ -99,7 +99,7 @@ export async function translateCommand(options: {
             // Parse HTML once, then translate for all languages in parallel
             const htmlContent = await fs.readFile(path.join(sourceDir, htmlFile), 'utf-8');
             const sharedProcessor = new HtmlProcessor(config);
-            const extracted = await sharedProcessor.extractTranslatableContent(htmlContent);
+            const extracted = await sharedProcessor.extractTranslatableContent(htmlContent, htmlFile);
             await Promise.all(
               config.targetLanguages.map(async targetLanguage => record(await translateFileWithExtracted(
                 htmlFile, targetLanguage, sourceDir, extracted, sharedProcessor, config, translator
@@ -220,7 +220,7 @@ async function performDryRun(
 
   for (const htmlFile of htmlFiles) {
     const html = await fs.readFile(path.join(sourceDir, htmlFile), 'utf-8');
-    const { mapping, page: context } = await new HtmlProcessor(config).extractTranslatableContent(html);
+    const { mapping, page: context } = await new HtmlProcessor(config).extractTranslatableContent(html, htmlFile);
     const kinds = Array.from(collectKinds(mapping));
     for (const language of config.targetLanguages) {
       const pending: string[] = [];

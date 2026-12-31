@@ -9,7 +9,7 @@ const { processPage, wrap } = require('./helpers');
 
 console.warn = () => {};
 const extract = (html, config = {}) =>
-  new HtmlProcessor({ sourceDir: '.', outputDir: 'o', targetLanguages: ['en'], ...config }).extractTranslatableContent(html);
+  new HtmlProcessor({ sourceDir: '.', outputDir: 'o', targetLanguages: ['en'], ...config }).extractTranslatableContent(html, 'index.html');
 
 test('bodyやhtmlのdata-no-translateで要素が重複しない', async () => {
   const body = await processPage('<html lang="ja"><head><title>題</title></head><body class="c" data-no-translate><p>文</p></body></html>');

@@ -8,7 +8,7 @@ async function processPage(html, { config = {}, lang = 'en', page = 'index.html'
     sourceDir: '.', outputDir: 'out', targetLanguages: ['en', 'fr'], sourceLanguage: 'ja',
     seo: { baseUrl: 'https://ex.com' }, ...config,
   });
-  const { mapping, processedHtml } = await processor.extractTranslatableContent(html);
+  const { mapping, processedHtml } = await processor.extractTranslatableContent(html, page);
   const translations = {};
   for (const [key, text] of mapping) translations[key] = text.replace(JA, 'TR');
   return processor.applyTranslations(processedHtml, translations, lang, page);

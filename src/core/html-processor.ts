@@ -4,6 +4,7 @@ import { minimatch } from 'minimatch';
 import { PageContext, TranslatorConfig } from '../types';
 import { BlockExtractor, applyBlockTranslations, hasLetters } from './block-extractor';
 import { mapJsonLdTexts, serializeJsonLd } from './json-ld';
+import { rebaseRelativeUrls } from './relative-urls';
 import { detectLanguage, isSameLanguage } from '../utils/language';
 
 const TRANSLATABLE_ATTRIBUTES = [
@@ -183,8 +184,10 @@ export class HtmlProcessor {
   private protectNoTranslateElements($: cheerio.CheerioAPI): void {
     $('[data-no-translate]').each((_, elem) => {
       const $elem = $(elem);
-      // 文書の骨組みを置き換えると、再パース時に補われて二重になるため、中身だけを保護する
-      if ($elem.is('head,body')) {
+      // 文書の骨組みを置き換えると、再パース時に補われて二重になるため、中身だけを保護する。
+      // <head> の canonical と hreflang は更新が必要なので、文章の抽出だけを後で取り消す
+      if ($elem.is('head')) return;
+      if ($elem.is('body')) {
         $elem.html(this.createPlaceholder($elem.html() ?? ''));
         return;
       }
@@ -194,7 +197,7 @@ export class HtmlProcessor {
     });
   }
 
-  async extractTranslatableContent(html: string): Promise<{
+  async extractTranslatableContent(html: string, pagePath: string): Promise<{
     translatable: string[];
     mapping: Map<string, string>;
     processedHtml: string;
@@ -216,6 +219,9 @@ export class HtmlProcessor {
     if (this.excludedPage !== undefined) {
       return { translatable, mapping, processedHtml: html, page: {} };
     }
+
+    // スクリプトやアイコンを保護する前に、その中の参照も含めて直す
+    rebaseRelativeUrls($, pagePath, sitePath => this.isRewritablePath(sitePath));
 
     // Must run before scripts are protected
     this.extractJsonLd($, translatable, mapping);
@@ -340,6 +346,13 @@ export class HtmlProcessor {
       mapping.set(key, twitterImageAlt);
     }
 
+    if ($('head').is('[data-no-translate]')) {
+      for (const key of Array.from(mapping.keys())) {
+        if (/^__(TITLE|META|OG|TWITTER)_/.test(key)) mapping.delete(key);
+      }
+      translatable.splice(0, translatable.length, ...mapping.values());
+    }
+
     this.extractAttributes($, translatable, mapping);
 
     new BlockExtractor($, this.placeholderMap, html => {
@@ -409,7 +422,7 @@ export class HtmlProcessor {
     for (const { name, selector } of TRANSLATABLE_ATTRIBUTES) {
       $(selector).each((_, elem) => {
         const value = $(elem).attr(name) ?? '';
-        if (!hasLetters(value) || $(elem).is('[data-no-translate]')) return;
+        if (!hasLetters(value) || $(elem).closest('[data-no-translate]').length > 0) return;
         const key = `__ATTR_${translatable.length}__`;
         translatable.push(value);
         mapping.set(key, value);
@@ -797,7 +810,7 @@ export class HtmlProcessor {
     const { baseUrl } = this;
 
     // Rewrite href attributes on <a> tags
-    $('a[href]').each((_, elem) => {
+    $('a[href],area[href]').each((_, elem) => {
       const $elem = $(elem);
       const href = $elem.attr('href') || '';
 
