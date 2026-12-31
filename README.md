@@ -109,6 +109,7 @@ Set `sourceLanguage` to the language your site is written in. If omitted, it is 
 Set `seo.baseUrl` to your site's public URL. The generated tags assume that the original pages are served from the site root and translations from `/{language}/` (e.g. `/about/` and `/en/about/`).
 
 - `hreflang` tags are generated per page, and `x-default` points to the original page
+- Links to pages matched by `ignorePaths` keep their URL. If your site already has pages in another language that is not in `targetLanguages` (e.g. `/de/`), add `de/**` to `ignorePaths`
 - `canonical` on translated pages is rewritten to point to the translated page itself
 - The original pages are not modified. Add the same `hreflang` tags to them, because search engines require the links to be mutual
 

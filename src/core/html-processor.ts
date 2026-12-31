@@ -1,4 +1,5 @@
 import * as cheerio from 'cheerio';
+import { randomBytes } from 'crypto';
 import { minimatch } from 'minimatch';
 import { PageContext, TranslatorConfig } from '../types';
 import { BlockExtractor, applyBlockTranslations, hasLetters } from './block-extractor';
@@ -17,6 +18,8 @@ export class HtmlProcessor {
   private config: TranslatorConfig;
   private placeholderMap: Map<string, string>;
   private placeholderIndex: number;
+  // 原文に同じ文字列のコメントがあっても区別できるよう、毎回変える
+  private readonly placeholderPrefix = `__SKIP_PLACEHOLDER_${randomBytes(8).toString('hex')}_`;
   // RSC payload strings to translate: key -> original text
   private rscStrings: Map<string, string>;
   // Dynamic translation texts: original -> key
@@ -35,7 +38,7 @@ export class HtmlProcessor {
 
   private createPlaceholder(content: string): string {
     // コメントなら <head> や <table> の中でも、再パース時に位置が動かない
-    const placeholder = `<!--__SKIP_PLACEHOLDER_${this.placeholderIndex++}__-->`;
+    const placeholder = `<!--${this.placeholderPrefix}${this.placeholderIndex++}__-->`;
     this.placeholderMap.set(placeholder, content);
     return placeholder;
   }
@@ -53,7 +56,7 @@ export class HtmlProcessor {
 
   // 保護した要素の中に別の保護要素が入れ子になる場合があるため、再帰的に復元する
   private restorePlaceholders(content: string): string {
-    return content.replace(/<!--__SKIP_PLACEHOLDER_\d+__-->/g, placeholder => {
+    return content.replace(/<!--__SKIP_PLACEHOLDER_\w+-->/g, placeholder => {
       const original = this.placeholderMap.get(placeholder);
       return original === undefined ? placeholder : this.restorePlaceholders(original);
     });
@@ -342,10 +345,17 @@ export class HtmlProcessor {
     // Extract texts from data-translate-dynamic elements for runtime translation map
     this.extractDynamicTranslations($, translatable, mapping);
 
+    const page: PageContext = {
+      title,
+      description: metaDescription,
+      sourceLanguage: this.pageSourceLanguage,
+      placeholders: this.collectPlaceholderTexts($),
+    };
+
     // Return processed HTML with placeholders
     const processedHtml = $.html();
 
-    return { translatable, mapping, processedHtml, page: { title, description: metaDescription, placeholders: this.collectPlaceholderTexts($) } };
+    return { translatable, mapping, processedHtml, page };
   }
 
   /** 翻訳する文字列を登録し、適用時に見分けられるよう <script> に印を付ける */

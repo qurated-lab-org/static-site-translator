@@ -9,13 +9,14 @@ const path = require('path');
 const CLI = path.join(__dirname, '../dist/cli.js');
 
 /** 模擬APIサーバーを立ててCLIを実行する */
-async function runCli(args, respond) {
+async function runCli(args, respond, prepare = () => {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ast-'));
   fs.mkdirSync(path.join(dir, 'site'));
   fs.writeFileSync(path.join(dir, 'site/ok.html'), '<html><head></head><body><p>成功</p></body></html>');
   fs.writeFileSync(path.join(dir, 'site/ng.html'), '<html><head></head><body><p>失敗</p></body></html>');
   fs.writeFileSync(path.join(dir, 'translator.config.json'),
     JSON.stringify({ sourceDir: 'site', outputDir: 'out', targetLanguages: ['en'], seo: { baseUrl: 'https://ex.com' } }));
+  prepare(dir);
   let calls = 0;
   const server = http.createServer((req, res) => {
     let body = '';
@@ -67,4 +68,11 @@ test('--dry-runはAPIを呼ばず終了コード0', async () => {
   const { code, calls } = await runCli(['--dry-run'], translated);
   assert.equal(code, 0);
   assert.equal(calls, 0);
+});
+
+test('読み込めないファイルがあっても、残りを処理したうえで終了コード1', async () => {
+  // 名前だけがHTMLの、リンク先の無いシンボリックリンク
+  const { code, exists } = await runCli([], translated, dir => fs.symlinkSync('missing', path.join(dir, 'site/broken.html')));
+  assert.equal(code, 1);
+  assert.ok(exists('out/en/ok.html') && exists('out/en/ng.html') && exists('out/translation-report.json'));
 });

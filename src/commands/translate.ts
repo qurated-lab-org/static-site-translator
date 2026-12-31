@@ -88,52 +88,33 @@ export async function translateCommand(options: {
     for (const htmlFile of htmlFiles) {
       tasks.push(
         limit(async () => {
-          const sourcePath = path.join(sourceDir, htmlFile);
-          const htmlContent = await fs.readFile(sourcePath, 'utf-8');
+          const record = (result: FileTranslationResult) => {
+            results.push(result);
+            if (result.success) stats.successfulFiles++;
+            else stats.failedFiles++;
+            printProgress(htmlFile, result, stats, options.verbose || false);
+          };
 
-          // Parse HTML once, then translate for all languages in parallel
-          const sharedProcessor = new HtmlProcessor(config);
-          const extracted = await sharedProcessor.extractTranslatableContent(htmlContent);
-
-          await Promise.all(
-            config.targetLanguages.map(async (targetLanguage) => {
-              const result = await translateFileWithExtracted(
-                htmlFile,
-                targetLanguage,
-                sourceDir,
-                extracted,
-                sharedProcessor,
-                config,
-                translator
-              );
-              results.push(result);
-
-              if (result.success) {
-                stats.successfulFiles++;
-              } else {
-                stats.failedFiles++;
-              }
-
-              const progress = Math.round(
-                ((stats.successfulFiles + stats.failedFiles) / stats.totalFiles) * 100
-              );
-
-              if (result.success) {
-                console.log(
-                  chalk.green('✓') +
-                  ` ${chalk.gray(htmlFile)} → ${chalk.cyan(targetLanguage)} ` +
-                  chalk.gray(`(${progress}%)`) +
-                  (options.verbose ? chalk.blue(` [${result.reusedCount ?? 0} reused, ${result.tokensUsed ?? 0} tokens]`) : '')
-                );
-              } else {
-                console.log(
-                  chalk.red('✗') +
-                  ` ${chalk.gray(htmlFile)} → ${chalk.cyan(targetLanguage)} ` +
-                  chalk.red(`Failed: ${result.error}`)
-                );
-              }
-            })
-          );
+          try {
+            // Parse HTML once, then translate for all languages in parallel
+            const htmlContent = await fs.readFile(path.join(sourceDir, htmlFile), 'utf-8');
+            const sharedProcessor = new HtmlProcessor(config);
+            const extracted = await sharedProcessor.extractTranslatableContent(htmlContent);
+            await Promise.all(
+              config.targetLanguages.map(async targetLanguage => record(await translateFileWithExtracted(
+                htmlFile, targetLanguage, sourceDir, extracted, sharedProcessor, config, translator
+              )))
+            );
+          } catch (error) {
+            // 読み込みや解析に失敗しても、ほかのページの処理は続ける
+            config.targetLanguages.forEach(language => record({
+              source: path.join(sourceDir, htmlFile),
+              target: path.join(config.outputDir, language, htmlFile),
+              language,
+              success: false,
+              error: error instanceof Error ? error.message : 'Unknown error',
+            }));
+          }
 
           // 途中で中断しても、翻訳済みの分は次回に使えるようにする
           cache.save();
@@ -165,6 +146,17 @@ export async function translateCommand(options: {
     spinner.fail(`Error: ${error instanceof Error ? error.message : 'Unknown error'}`);
     process.exit(1);
   }
+}
+
+function printProgress(htmlFile: string, result: FileTranslationResult, stats: TranslationStats, verbose: boolean): void {
+  const progress = Math.round(((stats.successfulFiles + stats.failedFiles) / stats.totalFiles) * 100);
+  const label = `${chalk.gray(htmlFile)} → ${chalk.cyan(result.language)}`;
+  if (!result.success) {
+    console.log(`${chalk.red('✗')} ${label} ${chalk.red(`Failed: ${result.error}`)}`);
+    return;
+  }
+  const detail = verbose ? chalk.blue(` [${result.reusedCount ?? 0} reused, ${result.tokensUsed ?? 0} tokens]`) : '';
+  console.log(`${chalk.green('✓')} ${label} ${chalk.gray(`(${progress}%)`)}${detail}`);
 }
 
 async function translateFileWithExtracted(
@@ -233,8 +225,8 @@ async function performDryRun(
     for (const language of config.targetLanguages) {
       const pending = kinds.filter(([original, kind]) => {
         const { text } = toSourceText(original, kind, context);
-        const id = JSON.stringify([language, kind, text]);
-        if (known.has(id) || config.glossary?.[language]?.[original] || cache.get(language, kind, text)) return false;
+        const id = JSON.stringify([language, context.sourceLanguage, kind, text]);
+        if (known.has(id) || config.glossary?.[language]?.[original] || cache.get(language, kind, text, context.sourceLanguage)) return false;
         known.add(id);
         return true;
       });
