@@ -1,5 +1,6 @@
 import * as cheerio from 'cheerio';
 import { TranslatorConfig } from '../types';
+import { detectLanguage, isSameLanguage } from '../utils/language';
 
 export class HtmlProcessor {
   private config: TranslatorConfig;
@@ -9,6 +10,8 @@ export class HtmlProcessor {
   private rscStrings: Map<string, string>;
   // Dynamic translation texts: original -> key
   private dynamicTexts: Map<string, string>;
+  // 処理中のページの原文の言語（設定が無ければHTMLから判定）
+  private pageSourceLanguage: string;
 
   constructor(config: TranslatorConfig) {
     this.config = config;
@@ -16,20 +19,22 @@ export class HtmlProcessor {
     this.placeholderIndex = 0;
     this.rscStrings = new Map();
     this.dynamicTexts = new Map();
+    this.pageSourceLanguage = config.sourceLanguage || 'ja';
   }
 
   private createPlaceholder(content: string): string {
-    const placeholder = `__SKIP_PLACEHOLDER_${this.placeholderIndex++}__`;
+    // コメントなら <head> や <table> の中でも、再パース時に位置が動かない
+    const placeholder = `<!--__SKIP_PLACEHOLDER_${this.placeholderIndex++}__-->`;
     this.placeholderMap.set(placeholder, content);
     return placeholder;
   }
 
+  // 保護した要素の中に別の保護要素が入れ子になる場合があるため、再帰的に復元する
   private restorePlaceholders(content: string): string {
-    let result = content;
-    for (const [placeholder, original] of this.placeholderMap.entries()) {
-      result = result.replace(new RegExp(placeholder, 'g'), original);
-    }
-    return result;
+    return content.replace(/<!--__SKIP_PLACEHOLDER_\d+__-->/g, placeholder => {
+      const original = this.placeholderMap.get(placeholder);
+      return original === undefined ? placeholder : this.restorePlaceholders(original);
+    });
   }
 
   // ソース言語がCJK系かどうか（RSCペイロード処理の要否判定に使用）
@@ -171,6 +176,8 @@ export class HtmlProcessor {
     this.placeholderIndex = 0;
     this.rscStrings.clear();
     this.dynamicTexts.clear();
+    this.pageSourceLanguage = this.config.sourceLanguage
+      || detectLanguage($('html').attr('lang'), $('body').clone().find('script,style').remove().end().text());
 
     // Replace elements that should not be translated with placeholders
     // Note: Next.js RSC payload scripts (self.__next_f.push) are handled separately
@@ -183,7 +190,7 @@ export class HtmlProcessor {
           $elem.attr('data-rsc-payload', 'true');
           return; // skip placeholder for now
         }
-        const placeholder = this.createPlaceholder(`<script${this.getAttributes($elem)}>` + content + '</script>');
+        const placeholder = this.createPlaceholder($.html($elem));
         $elem.replaceWith(placeholder);
       });
     }
@@ -191,8 +198,7 @@ export class HtmlProcessor {
     if (this.config.safety?.preserveStyles !== false) {
       $('style').each((_, elem) => {
         const $elem = $(elem);
-        const content = $elem.html() || '';
-        const placeholder = this.createPlaceholder(`<style${this.getAttributes($elem)}>` + content + '</style>');
+        const placeholder = this.createPlaceholder($.html($elem));
         $elem.replaceWith(placeholder);
       });
     }
@@ -209,9 +215,7 @@ export class HtmlProcessor {
     if (this.config.safety?.preserveCodeBlocks !== false) {
       $('pre, code').each((_, elem) => {
         const $elem = $(elem);
-        const tagName = elem.tagName.toLowerCase();
-        const content = $elem.html() || '';
-        const placeholder = this.createPlaceholder(`<${tagName}${this.getAttributes($elem)}>` + content + `</${tagName}>`);
+        const placeholder = this.createPlaceholder($.html($elem));
         $elem.replaceWith(placeholder);
       });
     }
@@ -531,7 +535,8 @@ export class HtmlProcessor {
   async applyTranslations(
     processedHtml: string,
     translations: Record<string, string>,
-    targetLanguage: string
+    targetLanguage: string,
+    pagePath: string
   ): Promise<string> {
     const $ = cheerio.load(processedHtml, { decodeEntities: false } as any);
 
@@ -633,14 +638,17 @@ export class HtmlProcessor {
     // Inject dynamic translations map for runtime use
     this.injectDynamicTranslationsScript($, translations);
 
-    // Rewrite internal links for non-Japanese pages (e.g. /spots/ -> /en/spots/)
-    if (targetLanguage !== 'ja') {
+    const sitePath = this.getSitePath($, pagePath);
+
+    // Rewrite internal links for translated pages (e.g. /spots/ -> /en/spots/)
+    if (!this.isSourceLanguage(targetLanguage)) {
       this.rewriteInternalLinks($, targetLanguage);
+      this.rewriteCanonical($, targetLanguage, sitePath);
     }
 
     // Add hreflang tags if enabled
     if (this.config.seo?.injectHreflang !== false) {
-      this.injectHreflangTags($, targetLanguage);
+      this.injectHreflangTags($, sitePath);
     }
 
     // Add language attribute to html tag
@@ -968,16 +976,8 @@ export class HtmlProcessor {
       const $elem = $(elem);
       const href = $elem.attr('href') || '';
 
-      // Only rewrite absolute internal paths (starting with /) that don't already have the prefix
-      if (
-        href.startsWith('/') &&
-        !href.startsWith(`/${targetLanguage}/`) &&
-        href !== `/${targetLanguage}` &&
-        !href.startsWith('//') &&
-        !href.startsWith('/assets/') &&
-        !href.startsWith('/favicon')
-      ) {
-        $elem.attr('href', prefix + (href === '/' ? '/' : href));
+      if (this.isRewritablePath(href)) {
+        $elem.attr('href', prefix + href);
       }
     });
 
@@ -986,7 +986,7 @@ export class HtmlProcessor {
     if (ogUrl) {
       try {
         const url = new URL(ogUrl);
-        if (!url.pathname.startsWith(prefix)) {
+        if (url.pathname !== prefix && !url.pathname.startsWith(`${prefix}/`)) {
           url.pathname = prefix + url.pathname;
           $('meta[property="og:url"]').attr('content', url.toString());
         }
@@ -996,48 +996,75 @@ export class HtmlProcessor {
     }
   }
 
-  private injectHreflangTags($: cheerio.CheerioAPI, currentLanguage: string): void {
+  /** ページへの内部リンクだけを対象にし、PDFなどのファイルや言語別URLは除く */
+  private isRewritablePath(href: string): boolean {
+    if (!href.startsWith('/') || href.startsWith('//')) return false;
+    const pathname = href.split(/[?#]/)[0] ?? '';
+    const segments = pathname.split('/');
+    if (segments[1] === 'assets') return false;
+    if (this.config.targetLanguages.includes(segments[1] ?? '')) return false;
+    const extension = segments[segments.length - 1]?.match(/\.([a-z0-9]*[a-z][a-z0-9]*)$/i)?.[1];
+    return !extension || /^html?$/i.test(extension);
+  }
+
+  private isSourceLanguage(language: string): boolean {
+    return isSameLanguage(language, this.pageSourceLanguage);
+  }
+
+  private get baseUrl(): string {
+    return (this.config.seo?.baseUrl ?? '').replace(/\/$/, '');
+  }
+
+  /**
+   * サイト内でのページの位置（先頭の / を除く）。
+   * canonicalがあれば公開URLの形式（拡張子や末尾スラッシュの有無）に合わせる。
+   */
+  private getSitePath($: cheerio.CheerioAPI, pagePath: string): string {
+    const canonical = $('link[rel="canonical"]').attr('href');
+    if (canonical && this.baseUrl) {
+      try {
+        const base = new URL(`${this.baseUrl}/`);
+        const url = new URL(canonical, base);
+        if (url.origin === base.origin && url.pathname.startsWith(base.pathname)) {
+          return url.pathname.slice(base.pathname.length);
+        }
+      } catch {
+        // skip invalid URLs
+      }
+    }
+    return encodeURI(pagePath.replace(/\\/g, '/').replace(/(^|\/)index\.html$/, '$1'));
+  }
+
+  /** 原文はサイト直下、翻訳は /{言語}/ 以下に置かれる前提でURLを組み立てる */
+  private getPageUrl(language: string, sitePath: string): string {
+    const prefix = this.isSourceLanguage(language) ? '/' : `/${language}/`;
+    return `${this.baseUrl}${prefix}${sitePath}`;
+  }
+
+  // canonicalが原文を指したままだと、翻訳ページが検索結果に載らない
+  private rewriteCanonical($: cheerio.CheerioAPI, targetLanguage: string, sitePath: string): void {
+    if (!this.baseUrl) return;
+    $('link[rel="canonical"]').attr('href', this.getPageUrl(targetLanguage, sitePath));
+  }
+
+  private injectHreflangTags($: cheerio.CheerioAPI, sitePath: string): void {
     // Remove existing hreflang tags
     $('link[rel="alternate"][hreflang]').remove();
 
-    const baseUrl = this.config.seo?.baseUrl;
-
     // Warn if baseUrl is not configured
-    if (!baseUrl) {
+    if (!this.baseUrl) {
       console.warn('⚠️  seo.baseUrl is not configured. Hreflang tags will use relative paths, which may not be ideal for SEO.');
     }
 
-    // Add hreflang tags for all configured languages
-    const languages = [
-      ...this.config.targetLanguages,
-      this.getSourceLanguage(),
-    ].filter((lang, index, self) => self.indexOf(lang) === index);
+    const source = this.pageSourceLanguage;
+    const languages = [source, ...this.config.targetLanguages.filter(lang => !this.isSourceLanguage(lang))];
+    const links = [
+      ...languages.map(lang => [lang, this.getPageUrl(lang, sitePath)]),
+      ['x-default', this.getPageUrl(source, sitePath)],
+    ];
 
-    languages.forEach(lang => {
-      const hreflang = lang === currentLanguage ? 'x-default' : lang;
-
-      // Generate absolute or relative URL
-      const href = baseUrl
-        ? `${baseUrl.replace(/\/$/, '')}/${lang}/`
-        : `/${lang}/`;
-
-      $('head').append(`<link rel="alternate" hreflang="${hreflang}" href="${href}" />\n`);
-    });
-  }
-
-  private getSourceLanguage(): string {
-    // Try to detect from existing HTML or default to 'en'
-    return 'en';
-  }
-
-  private getAttributes($elem: cheerio.Cheerio<any>): string {
-    const attrs = $elem.attr();
-    if (!attrs || Object.keys(attrs).length === 0) {
-      return '';
+    for (const [hreflang, href] of links) {
+      $('head').append(`<link rel="alternate" hreflang="${hreflang}" href="${href}">\n`);
     }
-
-    return ' ' + Object.entries(attrs)
-      .map(([key, value]) => `${key}="${value}"`)
-      .join(' ');
   }
 }

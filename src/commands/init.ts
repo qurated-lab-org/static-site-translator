@@ -4,7 +4,7 @@ import * as path from 'path';
 import chalk from 'chalk';
 import boxen from 'boxen';
 import { TranslatorConfig } from '../types';
-import { validateLanguageCode, saveConfig } from '../utils/config';
+import { DEFAULT_MODEL, validateLanguageCode, saveConfig } from '../utils/config';
 
 export async function initCommand(): Promise<void> {
   console.log(boxen(
@@ -69,11 +69,11 @@ export async function initCommand(): Promise<void> {
       name: 'openaiModel',
       message: 'Select OpenAI model:',
       choices: [
-        { name: 'GPT-4o mini (Recommended - Fast & Affordable)', value: 'gpt-4o-mini' },
-        { name: 'GPT-4o (Higher quality)', value: 'gpt-4o' },
-        { name: 'GPT-4 Turbo', value: 'gpt-4-turbo' },
+        { name: 'GPT-6 Luna (Recommended - Fast & Affordable)', value: DEFAULT_MODEL },
+        { name: 'GPT-6.1 Terra (Higher quality)', value: 'gpt-6.1-terra' },
+        { name: 'GPT-6.2 Sol (Highest quality of the three)', value: 'gpt-6.2-sol' },
       ],
-      default: 'gpt-4o-mini',
+      default: DEFAULT_MODEL,
     },
     {
       type: 'confirm',

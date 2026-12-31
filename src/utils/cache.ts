@@ -1,15 +1,33 @@
 import * as crypto from 'crypto';
 import * as fs from 'fs-extra';
 import * as path from 'path';
-import { TranslationCache } from '../types';
+import { TranslationCache, TranslatorConfig } from '../types';
+
+// プロンプトやHTML処理を変えて訳や出力が変わるときに上げる
+const CACHE_VERSION = 2;
+
+/** 出力に影響する設定だけをまとめた文字列。変わるとキャッシュが無効になる */
+export function cacheFingerprint(config: TranslatorConfig, language: string): string {
+  return JSON.stringify([
+    CACHE_VERSION,
+    config.openaiModel,
+    config.sourceLanguage,
+    config.targetLanguages,
+    config.glossary?.[language],
+    config.seo,
+    config.safety,
+  ]);
+}
 
 export class CacheManager {
   private cacheDir: string;
   private enabled: boolean;
+  private fingerprint: (language: string) => string;
 
-  constructor(cacheDir: string, enabled: boolean = true) {
+  constructor(cacheDir: string, enabled: boolean, fingerprint: (language: string) => string) {
     this.cacheDir = cacheDir;
     this.enabled = enabled;
+    this.fingerprint = fingerprint;
   }
 
   async initialize(): Promise<void> {
@@ -39,7 +57,7 @@ export class CacheManager {
     try {
       if (await fs.pathExists(cacheFile)) {
         const cache: TranslationCache = await fs.readJson(cacheFile);
-        const contentHash = this.generateHash(content);
+        const contentHash = this.generateHash(`${this.fingerprint(language)}\n${content}`);
 
         // Check if content hasn't changed
         if (cache.hash === contentHash && cache.translations[language]) {
@@ -63,7 +81,7 @@ export class CacheManager {
     if (!this.enabled) return;
 
     const cacheFile = this.getCacheFilePath(sourceFile, language);
-    const contentHash = this.generateHash(content);
+    const contentHash = this.generateHash(`${this.fingerprint(language)}\n${content}`);
 
     let cache: TranslationCache;
 

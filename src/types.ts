@@ -39,6 +39,7 @@ export interface FileTranslationResult {
   success: boolean;
   error?: string;
   tokensUsed?: number;
+  untranslatedCount?: number;
 }
 
 export interface TranslationStats {

@@ -7,12 +7,29 @@ import dotenv from 'dotenv';
 // Load environment variables
 dotenv.config();
 
+export const DEFAULT_MODEL = 'gpt-6-luna';
+
+// https://developers.openai.com/api/docs/deprecations （2026-12-31 確認）
+const MODEL_SHUTDOWNS: Array<{ pattern: RegExp; date: string; replacement: string }> = [
+  { pattern: /^gpt-4o(-mini)?(-\d{4}-\d{2}-\d{2})?$/, date: '2027-01-14', replacement: DEFAULT_MODEL },
+  { pattern: /^gpt-4(-turbo(-\d{4}-\d{2}-\d{2})?|-0613)?$/, date: '2026-10-23', replacement: 'gpt-6.1-terra' },
+];
+
+/** 停止済み、または停止予定のモデルなら警告文を返す */
+export function getModelWarning(model: string, now: Date = new Date()): string | null {
+  const shutdown = MODEL_SHUTDOWNS.find(({ pattern }) => pattern.test(model));
+  if (!shutdown) return null;
+  const status = now >= new Date(shutdown.date) ? 'was shut down' : 'will be shut down';
+  return `OpenAI model "${model}" ${status} on ${shutdown.date}. Set "openaiModel" to "${shutdown.replacement}" in translator.config.json.`;
+}
+
 const ConfigSchema = z.object({
   sourceDir: z.string().min(1),
   outputDir: z.string().min(1),
+  sourceLanguage: z.string().min(1).optional(),
   targetLanguages: z.array(z.string()).min(1),
   openaiApiKey: z.string().optional(),
-  openaiModel: z.string().optional().default('gpt-4o-mini'),
+  openaiModel: z.string().optional().default(DEFAULT_MODEL),
   glossary: z.record(z.string(), z.record(z.string(), z.string())).optional(),
   ignorePaths: z.array(z.string()).optional(),
   cache: z.object({

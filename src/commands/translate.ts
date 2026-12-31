@@ -6,8 +6,8 @@ import ora from 'ora';
 import pLimit from 'p-limit';
 import boxen from 'boxen';
 import { TranslatorConfig, FileTranslationResult, TranslationStats } from '../types';
-import { loadConfig } from '../utils/config';
-import { CacheManager } from '../utils/cache';
+import { getModelWarning, loadConfig } from '../utils/config';
+import { CacheManager, cacheFingerprint } from '../utils/cache';
 import { Translator } from '../core/translator';
 import { HtmlProcessor } from '../core/html-processor';
 
@@ -25,10 +25,14 @@ export async function translateCommand(options: {
     const config = await loadConfig(options.config);
     spinner.succeed('Configuration loaded');
 
+    const modelWarning = getModelWarning(config.openaiModel ?? '');
+    if (modelWarning) console.warn(chalk.yellow(`⚠️  ${modelWarning}`));
+
     // Initialize cache
     const cacheManager = new CacheManager(
       config.cache?.directory || '.translator-cache',
-      config.cache?.enabled !== false
+      config.cache?.enabled !== false,
+      lang => cacheFingerprint(config, lang)
     );
 
     if (options.clearCache) {
@@ -197,7 +201,7 @@ async function translateFileWithExtracted(
 
     if (!extracted || extracted.translatable.length === 0) {
       const { processedHtml } = extracted || await sharedProcessor.extractTranslatableContent(htmlContent);
-      const translatedHtml = await sharedProcessor.applyTranslations(processedHtml, {}, targetLanguage);
+      const translatedHtml = await sharedProcessor.applyTranslations(processedHtml, {}, targetLanguage, htmlFile);
       await fs.ensureDir(path.dirname(targetPath));
       await fs.writeFile(targetPath, translatedHtml, 'utf-8');
       return { source: sourcePath, target: targetPath, language: targetLanguage, success: true };
@@ -205,14 +209,19 @@ async function translateFileWithExtracted(
 
     const { translatable, mapping, processedHtml } = extracted;
 
-    const translations = await translator.translateTexts(translatable, targetLanguage, mapping);
+    const { translations, untranslated } = await translator.translateTexts(translatable, targetLanguage, mapping);
 
-    const translatedHtml = await sharedProcessor.applyTranslations(processedHtml, translations, targetLanguage);
+    const translatedHtml = await sharedProcessor.applyTranslations(processedHtml, translations, targetLanguage, htmlFile);
 
     await fs.ensureDir(path.dirname(targetPath));
     await fs.writeFile(targetPath, translatedHtml, 'utf-8');
 
-    await cacheManager.set(htmlFile, htmlContent, targetLanguage, translatedHtml);
+    if (untranslated.length === 0) {
+      await cacheManager.set(htmlFile, htmlContent, targetLanguage, translatedHtml);
+    } else {
+      // 次回の実行で再翻訳できるよう、未完了の結果はキャッシュしない
+      console.warn(chalk.yellow(`⚠️  ${htmlFile} → ${targetLanguage}: ${untranslated.length} text(s) left untranslated`));
+    }
 
     return {
       source: sourcePath,
@@ -220,6 +229,7 @@ async function translateFileWithExtracted(
       language: targetLanguage,
       success: true,
       tokensUsed: translator.getTokensUsed(),
+      untranslatedCount: untranslated.length,
     };
 
   } catch (error) {

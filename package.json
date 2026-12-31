@@ -1,6 +1,6 @@
 {
   "name": "ai-static-translator",
-  "version": "0.1.4",
+  "version": "0.2.0",
   "description": "Smart multi-language translator for static sites powered by OpenAI",
   "main": "dist/cli.js",
   "bin": {
@@ -21,6 +21,7 @@
     "postbuild": "chmod +x dist/cli.js",
     "dev": "tsc --watch",
     "start": "node dist/cli.js",
+    "test": "pnpm run build && node --test \"test/*.test.js\"",
     "prepublishOnly": "npm run build"
   },
   "keywords": [
@@ -36,7 +37,7 @@
   "author": "Qurated Lab",
   "license": "MIT",
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=22.0.0"
   },
   "packageManager": "pnpm@8.0.0",
   "repository": {
@@ -54,16 +55,15 @@
     "commander": "^14.0.3",
     "dotenv": "^17.2.4",
     "fs-extra": "^11.3.3",
-    "glob": "^10.5.0",
+    "glob": "^15.0.20",
     "inquirer": "^8.2.7",
-    "openai": "^6.20.0",
+    "openai": "^7.83.0",
     "ora": "^5.4.1",
     "p-limit": "^3.1.0",
     "zod": "^4.3.6"
   },
   "devDependencies": {
     "@types/fs-extra": "^11.0.4",
-    "@types/glob": "^8.1.0",
     "@types/inquirer": "^9.0.9",
     "@types/node": "^25.2.3",
     "typescript": "^5.9.3"

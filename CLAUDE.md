@@ -19,6 +19,9 @@ pnpm run build
 # Development mode with watch
 pnpm run dev
 
+# Build and run the tests (no API calls)
+pnpm test
+
 # Run CLI commands
 node dist/cli.js init       # Initialize configuration
 node dist/cli.js translate  # Run translation
