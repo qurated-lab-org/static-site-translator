@@ -1,13 +1,110 @@
 import OpenAI from 'openai';
 import pLimit from 'p-limit';
-import { TranslatorConfig } from '../types';
+import { PageContext, TranslatorConfig } from '../types';
+import { SegmentCache } from '../utils/cache';
+import { DEFAULT_MODEL } from '../utils/config';
+import { describeLanguage } from '../utils/language';
+import { TokenUsage, calculateCost } from '../utils/pricing';
+import { CompactMarkup, compactMarkup, hasSameMarkup, restoreMarkup } from './markup';
+
+/** 1ページ・1言語ぶんの翻訳で共有する情報 */
+interface TranslationJob {
+  targetLanguage: string;
+  page: PageContext;
+  /** テキストごとの種類。訳し方の手がかりとして項目に添える */
+  kinds: Map<string, string>;
+  tokensUsed: number;
+}
+
+interface TranslationItem {
+  id: number;
+  text: string;
+}
+
+export interface TranslationOutcome {
+  /** マッピングのキーごとの訳文 */
+  translations: Record<string, string>;
+  /** 再試行しても訳を得られず、原文のままにしたテキスト */
+  untranslated: string[];
+  /** キャッシュまたは用語集で済み、APIに送らなかった文の数 */
+  reusedCount: number;
+  tokensUsed: number;
+}
+
+const BATCH_SIZE = 15;
+const MAX_ATTEMPTS = 3;
+const NON_RETRYABLE_STATUS = [400, 401, 403, 404];
+const BODY = 'body';
+
+function describeKind(key: string): string {
+  if (key.startsWith('__BLOCK_')) return BODY;
+  if (key.includes('KEYWORDS')) return 'keywords';
+  if (key.includes('DESC__')) return 'page description';
+  if (key.includes('SITE_NAME')) return 'site name';
+  if (key.startsWith('__ATTR_') || key.includes('_ALT__')) return 'UI label or image description';
+  if (key.includes('TITLE__')) return 'page title';
+  if (key.startsWith('__JSON_LD_')) return 'structured data';
+  return 'text';
+}
+
+const RESPONSE_FORMAT = {
+  type: 'json_schema' as const,
+  json_schema: {
+    name: 'translations',
+    strict: true,
+    schema: {
+      type: 'object',
+      properties: {
+        translations: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: { id: { type: 'integer' }, text: { type: 'string' } },
+            required: ['id', 'text'],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ['translations'],
+      additionalProperties: false,
+    },
+  },
+};
+
+/** テキストごとの種類を決める。同じ文が本文にもあれば、タグを検証できるよう本文として扱う */
+export function collectKinds(mapping: Map<string, string>): Map<string, string> {
+  const kinds = new Map<string, string>();
+  for (const [key, text] of mapping.entries()) {
+    const kind = describeKind(key);
+    if (kind === BODY || !kinds.has(text)) kinds.set(text, kind);
+  }
+  return kinds;
+}
+
+export interface SourceText extends CompactMarkup {
+  original: string;
+  kind: string;
+}
+
+/** 送信とキャッシュに使う形に変換する。題名や属性値は素のテキストなので、< があってもタグとして扱わない */
+export function toSourceText(original: string, kind: string, page: PageContext): SourceText {
+  const compact = kind === BODY ? compactMarkup(original, page.placeholders) : { text: original, tags: [] };
+  return { original, kind, ...compact };
+}
+
+const isRetryable = (error: any): boolean =>
+  !NON_RETRYABLE_STATUS.includes(error?.status) && error?.type !== 'insufficient_quota';
+
+/** 出力が上限に達して途中で切れたことを表す */
+class TruncatedOutputError extends Error {}
 
 export class Translator {
   private openai: OpenAI;
   private config: TranslatorConfig;
-  private tokensUsed: number = 0;
+  private usage: TokenUsage = { input: 0, cachedInput: 0, output: 0 };
+  private retryBaseMs: number = 1000;
 
-  constructor(config: TranslatorConfig) {
+  constructor(config: TranslatorConfig, private readonly cache?: SegmentCache) {
     this.config = config;
 
     if (!config.openaiApiKey) {
@@ -17,154 +114,159 @@ export class Translator {
     this.openai = new OpenAI({
       apiKey: config.openaiApiKey,
       timeout: 120000, // 120 second timeout per request
+      maxRetries: 0, // retries are handled in translateBatch
     });
   }
 
+  /** 得られた訳だけを返す。戻り値に無いテキストは翻訳できなかったもの */
   async translateBatch(
     texts: string[],
-    targetLanguage: string,
-    context?: { isTitle?: boolean; isMeta?: boolean; isHtmlBlock?: boolean }
-  ): Promise<Record<string, string>> {
-    if (texts.length === 0) {
-      return {};
-    }
+    job: TranslationJob
+  ): Promise<Map<string, string>> {
+    const result = new Map<string, string>();
 
-    const glossaryPrompt = this.buildGlossaryPrompt(targetLanguage);
-    const contextPrompt = this.buildContextPrompt(context);
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+      const pending = texts.filter(text => !result.has(text));
+      if (pending.length === 0) break;
 
-    const systemPrompt = `You are a professional translator specializing in website localization.
-${contextPrompt}
-${glossaryPrompt}
-Critical Rules:
-1. Input texts may contain HTML tags (e.g., <a>, <b>, <strong>, <em>, <span>, <br>, etc.)
-2. NEVER modify HTML tag structure, tag names, or attributes - ONLY translate text content
-3. Preserve all HTML tags EXACTLY as they appear in the input
-4. Translate text inside and between HTML tags while keeping the tags completely intact
-5. Example: "<a href='/login'>Login here</a>" → "<a href='/login'>ここでログイン</a>"
-6. Example: "Click <b>here</b> to continue." → "続けるには<b>こちら</b>をクリックしてください。"
-7. Maintain the original tone and style of the content
-8. Do NOT translate the following — leave them exactly as-is:
-   - Proper nouns: person names, place names, organization names
-   - Brand names and product names
-   - Words written in ALL CAPS that function as labels, titles, or identifiers (e.g. "VIOLINIST", "ARTIST", "PRODUCER")
-   - Technical terms, job titles used as identifiers, and terms that appear to be used as category labels rather than common words
-   - Any term explicitly listed in the glossary with the same value as the original
-9. For SEO elements (titles, meta descriptions), optimize for the target language's search patterns
-10. Preserve any HTML entities or special characters exactly as they appear
-11. Keep translations natural and culturally appropriate for ${targetLanguage}
-12. ALWAYS translate all source language text into ${targetLanguage}. Never leave untranslated text in the output — unless the term is explicitly in the glossary with the same value as the original.
-13. IMPORTANT: Return a JSON object with a "translations" array containing translations IN THE EXACT SAME ORDER as the input array
-14. The number of translations MUST equal the number of input texts`;
-
-    const userPrompt = `Translate the following ${texts.length} texts to ${targetLanguage}.
-
-CRITICAL: Return a JSON object with this EXACT structure:
-{
-  "translations": [
-    "translation of text 0",
-    "translation of text 1",
-    "translation of text 2",
-    ...
-  ]
-}
-
-The "translations" array MUST contain exactly ${texts.length} items in the same order as the input.
-
-Input texts (array of ${texts.length} items):
-${JSON.stringify(texts, null, 2)}`;
-
-    let retries = 0;
-    const maxRetries = 3;
-
-    while (retries < maxRetries) {
       try {
-        // Calculate appropriate max_tokens based on input size
-        const inputLength = texts.join('').length;
-        const estimatedOutputTokens = Math.max(1000, Math.ceil(inputLength * 2.5));
-        const maxTokens = Math.min(16000, estimatedOutputTokens);
-
-        const response = await this.openai.chat.completions.create({
-          model: this.config.openaiModel || 'gpt-4o-mini',
-          messages: [
-            { role: 'system', content: systemPrompt },
-            { role: 'user', content: userPrompt }
-          ],
-          temperature: 0.3,
-          max_tokens: maxTokens,
-          response_format: { type: "json_object" },
-        });
-
-        const content = response.choices[0]?.message?.content || '';
-
-        // Track token usage for cost estimation
-        if (response.usage) {
-          this.tokensUsed += response.usage.total_tokens;
-        }
-
-        // Parse JSON response with error handling
-        let parsed: { translations: string[] };
-        try {
-          parsed = JSON.parse(content);
-
-          // Validate response structure
-          if (!parsed.translations || !Array.isArray(parsed.translations)) {
-            throw new Error('Response missing "translations" array or translations is not an array');
-          }
-
-          // If count mismatches, pad with originals or truncate rather than failing
-          if (parsed.translations.length !== texts.length) {
-            console.warn(`Translation count mismatch: expected ${texts.length}, got ${parsed.translations.length}. Padding with originals.`);
-            while (parsed.translations.length < texts.length) {
-              parsed.translations.push(texts[parsed.translations.length] ?? '');
-            }
-            parsed.translations = parsed.translations.slice(0, texts.length);
-          }
-        } catch (parseError) {
-          console.error('Failed to parse JSON response:', content);
-          throw new Error(`Invalid JSON response from OpenAI API: ${parseError instanceof Error ? parseError.message : 'Unknown error'}`);
-        }
-
-        // Create mapping using array index
-        const result: Record<string, string> = {};
-        texts.forEach((text, index) => {
-          result[text] = parsed.translations[index] || text;
-        });
-
-        return result;
+        const received = await this.requestTranslations(pending, job);
+        received.forEach((translation, text) => result.set(text, translation));
       } catch (error: any) {
-        retries++;
-
-        if (retries < maxRetries) {
-          const isRateLimit = error?.status === 429 || error?.code === 'rate_limit_exceeded';
-          const waitTime = isRateLimit
-            ? Math.min(1000 * Math.pow(2, retries), 10000)
-            : 500;
-          console.warn(`Translation failed (attempt ${retries}/${maxRetries}): ${error instanceof Error ? error.message : 'Unknown error'}. Retrying in ${waitTime}ms...`);
-          await new Promise(resolve => setTimeout(resolve, waitTime));
-          continue;
+        if (error instanceof TruncatedOutputError && pending.length > 1) {
+          const middle = Math.ceil(pending.length / 2);
+          for (const half of [pending.slice(0, middle), pending.slice(middle)]) {
+            const part = await this.translateBatch(half, job);
+            part.forEach((translation, text) => result.set(text, translation));
+          }
+          break;
         }
 
-        console.error('Translation API error:', error);
-        throw new Error(`Failed to translate: ${error instanceof Error ? error.message : 'Unknown error'}`);
+        const message = error instanceof Error ? error.message : 'Unknown error';
+        if (attempt === MAX_ATTEMPTS || !isRetryable(error)) {
+          throw new Error(`Failed to translate: ${message}`);
+        }
+        const waitTime = Math.min(this.retryBaseMs * 2 ** attempt, 10000);
+        console.warn(`Translation failed (attempt ${attempt}/${MAX_ATTEMPTS}): ${message}. Retrying in ${waitTime}ms...`);
+        await new Promise(resolve => setTimeout(resolve, waitTime));
       }
     }
 
-    // This should never be reached, but TypeScript requires it
-    throw new Error('Failed to translate after maximum retries');
+    return result;
+  }
+
+  /** 1回分のAPI呼び出し。idで対応づけ、欠落やタグの過不足がある訳は含めない */
+  private async requestTranslations(
+    texts: string[],
+    job: TranslationJob
+  ): Promise<Map<string, string>> {
+    const sources = texts.map(text => toSourceText(text, job.kinds.get(text) ?? BODY, job.page));
+    const items = sources.map(({ kind, text }, id) => ({ id, kind, text }));
+
+    const response = await this.openai.chat.completions.create({
+      model: this.config.openaiModel || DEFAULT_MODEL,
+      messages: [
+        { role: 'system', content: this.buildSystemPrompt(job) },
+        {
+          role: 'user',
+          content: `Translate the "text" of the following ${items.length} items to ${describeLanguage(job.targetLanguage)}:\n${JSON.stringify(items, null, 2)}`,
+        },
+      ],
+      response_format: RESPONSE_FORMAT,
+      ...this.modelParams(),
+    });
+
+    if (response.usage) {
+      this.usage = {
+        input: this.usage.input + response.usage.prompt_tokens,
+        cachedInput: this.usage.cachedInput + (response.usage.prompt_tokens_details?.cached_tokens ?? 0),
+        output: this.usage.output + response.usage.completion_tokens,
+      };
+      job.tokensUsed += response.usage.total_tokens;
+    }
+
+    const choice = response.choices[0];
+    if (choice?.finish_reason === 'length') {
+      throw new TruncatedOutputError('Output was truncated');
+    }
+    if (choice?.message?.refusal) {
+      throw new Error(`Model refused to translate: ${choice.message.refusal}`);
+    }
+
+    const parsed = JSON.parse(choice?.message?.content || '{}') as { translations?: TranslationItem[] };
+    const result = new Map<string, string>();
+    for (const { id, text } of parsed.translations ?? []) {
+      const source = sources[id];
+      if (!source || !text) continue;
+      if (source.kind === BODY && !hasSameMarkup(text, source.text)) continue;
+      result.set(source.original, restoreMarkup(text, source.tags));
+      this.cache?.set(job.targetLanguage, source.kind, source.text, text);
+    }
+    return result;
+  }
+
+  /** GPT-4系までは temperature、以降の推論モデルは reasoning_effort を使う */
+  private modelParams() {
+    const isLegacy = /^gpt-(3|4)/.test(this.config.openaiModel || DEFAULT_MODEL);
+    return isLegacy
+      ? { temperature: 0.3, max_completion_tokens: 16000 }
+      : { reasoning_effort: 'low' as const, max_completion_tokens: 32000 };
+  }
+
+  private buildSystemPrompt(job: TranslationJob): string {
+    const target = describeLanguage(job.targetLanguage);
+    const source = this.config.sourceLanguage
+      ? `from ${describeLanguage(this.config.sourceLanguage)} `
+      : '';
+
+    return `You are a professional translator localizing a website ${source}into ${target}.
+
+# Style
+- Write what a native ${target} copywriter would write for this page, not a word-for-word rendering
+- Keep the meaning, facts, numbers and tone of the original. Do not add or omit information
+- Use one consistent level of formality and the same term for the same concept throughout
+- Each item has a "kind". Keep page titles and UI labels short, and make page titles and descriptions natural for search results
+
+# What to translate
+- Translate everything into ${target}, including technical terms that have an established translation
+- Keep brand names, product names, code, URLs and email addresses unchanged
+- For names of people, places and organizations, use the official or established form in ${target}. If there is none, transliterate names written in a script that ${target} readers cannot read
+- Keep short Latin labels written in ALL CAPS as a design element (e.g. "VIOLINIST") unchanged
+- The glossary overrides these rules
+
+# Markup
+- Items of kind "body" are HTML. Keep every tag exactly as it is, including attributes such as x="0", and put it around the corresponding words. Tags may move when the word order changes, but never add or remove one
+- <ph x="0">...</ph> stands for an icon (empty) or protected text such as code. Read its content as part of the sentence, write natural grammar and spacing around it, and keep the element and its content unchanged
+- Keep HTML entities such as &amp; and &lt; escaped
+
+# Output
+- Return exactly one translation for every item, with the same "id". Never merge or split items
+${this.buildGlossaryPrompt(job.targetLanguage)}${this.buildPagePrompt(job.page)}`;
   }
 
   async translateTexts(
     texts: string[],
     targetLanguage: string,
-    mapping: Map<string, string>
-  ): Promise<Record<string, string>> {
-    const uniqueTexts = Array.from(new Set(texts));
-    const batchSize = 15;
-    const translatedTexts: Record<string, string> = {};
+    mapping: Map<string, string>,
+    page: PageContext = {}
+  ): Promise<TranslationOutcome> {
+    const job: TranslationJob = { targetLanguage, page, kinds: collectKinds(mapping), tokensUsed: 0 };
+    const glossary = this.config.glossary?.[targetLanguage];
+    const translated = new Map<string, string>();
+    const pending: string[] = [];
+    for (const text of new Set(texts)) {
+      const source = toSourceText(text, job.kinds.get(text) ?? BODY, page);
+      const cached = this.cache?.get(targetLanguage, source.kind, source.text);
+      const known = glossary?.[text] || (cached && restoreMarkup(cached, source.tags));
+      if (known) translated.set(text, known);
+      else pending.push(text);
+    }
+
+    const reusedCount = translated.size;
 
     const batches: string[][] = [];
-    for (let i = 0; i < uniqueTexts.length; i += batchSize) {
-      batches.push(uniqueTexts.slice(i, i + batchSize));
+    for (let i = 0; i < pending.length; i += BATCH_SIZE) {
+      batches.push(pending.slice(i, i + BATCH_SIZE));
     }
 
     // Process batches in parallel (up to 5 concurrent API calls)
@@ -172,35 +274,22 @@ ${JSON.stringify(texts, null, 2)}`;
     await Promise.all(
       batches.map((batch) =>
         batchLimit(async () => {
-          // Determine context based on keys
-          const context: any = {};
-          for (const [key, value] of mapping.entries()) {
-            if (batch.includes(value)) {
-              if (key === '__TITLE__') context.isTitle = true;
-              if (key.startsWith('__META_')) context.isMeta = true;
-              if (key.startsWith('__BLOCK_')) context.isHtmlBlock = true;
-            }
-          }
-
-          const batchTranslations = await this.translateBatch(batch, targetLanguage, context);
-          Object.assign(translatedTexts, batchTranslations);
+          const part = await this.translateBatch(batch, job);
+          part.forEach((translation, text) => translated.set(text, translation));
         })
       )
     );
 
     // Map back using original keys
-    // Apply glossary overrides directly for exact matches
-    const glossary = this.config.glossary?.[targetLanguage] as Record<string, string> | undefined;
-    const result: Record<string, string> = {};
+    const translations: Record<string, string> = {};
+    const untranslated = new Set<string>();
     for (const [key, originalText] of mapping.entries()) {
-      if (glossary && glossary[originalText]) {
-        result[key] = glossary[originalText];
-      } else {
-        result[key] = translatedTexts[originalText] || originalText;
-      }
+      const translation = translated.get(originalText);
+      if (!translation) untranslated.add(originalText);
+      translations[key] = translation || originalText;
     }
 
-    return result;
+    return { translations, untranslated: Array.from(untranslated), reusedCount, tokensUsed: job.tokensUsed };
   }
 
   private buildGlossaryPrompt(targetLanguage: string): string {
@@ -213,34 +302,23 @@ ${JSON.stringify(texts, null, 2)}`;
       .map(([term, translation]) => `- "${term}" → "${translation}"`)
       .join('\n');
 
-    return `\nGlossary (use these translations consistently):\n${entries}\n`;
+    return `\n# Glossary (always use these translations)\n${entries}\n`;
   }
 
-  private buildContextPrompt(context?: { isTitle?: boolean; isMeta?: boolean; isHtmlBlock?: boolean }): string {
-    if (!context) return '';
-
-    if (context.isTitle) {
-      return 'You are translating a page title. Keep it concise and SEO-friendly.';
-    }
-
-    if (context.isMeta) {
-      return 'You are translating meta descriptions. Optimize for search engines while maintaining the message.';
-    }
-
-    if (context.isHtmlBlock) {
-      return 'You are translating HTML content blocks that may contain inline tags (<a>, <b>, <strong>, etc.). Preserve all HTML structure.';
-    }
-
-    return '';
+  private buildPagePrompt(page: PageContext): string {
+    const lines = [
+      page.title && `Title: ${page.title}`,
+      page.description && `Description: ${page.description}`,
+    ].filter(Boolean);
+    return lines.length > 0 ? `\n# Page being translated (for reference only)\n${lines.join('\n')}\n` : '';
   }
 
   getTokensUsed(): number {
-    return this.tokensUsed;
+    return this.usage.input + this.usage.output;
   }
 
-  estimateCost(): number {
-    // Rough estimation based on GPT-4 mini pricing
-    const costPer1kTokens = 0.00015; // $0.15 per 1M tokens
-    return (this.tokensUsed / 1000) * costPer1kTokens;
+  /** 費用（米ドル）。単価が不明なモデルでは null */
+  estimateCost(): number | null {
+    return calculateCost(this.config.openaiModel || DEFAULT_MODEL, this.usage);
   }
 }

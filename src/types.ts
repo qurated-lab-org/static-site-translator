@@ -26,10 +26,12 @@ export interface TranslatorConfig {
   };
 }
 
-export interface TranslationCache {
-  hash: string;
-  translations: Record<string, string>;
-  timestamp: number;
+/** 訳語を選ぶ手がかりとしてAIに伝えるページの情報 */
+export interface PageContext {
+  title?: string;
+  description?: string;
+  /** 保護したコードなどの中の文字（プレースホルダー → 文字） */
+  placeholders?: ReadonlyMap<string, string>;
 }
 
 export interface FileTranslationResult {
@@ -39,6 +41,8 @@ export interface FileTranslationResult {
   success: boolean;
   error?: string;
   tokensUsed?: number;
+  untranslatedCount?: number;
+  reusedCount?: number;
 }
 
 export interface TranslationStats {
@@ -46,7 +50,7 @@ export interface TranslationStats {
   successfulFiles: number;
   failedFiles: number;
   totalTokens: number;
-  estimatedCost: number;
+  estimatedCost: number | null;
   duration: number;
 }
 

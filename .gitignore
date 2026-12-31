@@ -35,4 +35,7 @@ coverage/
 
 # Temporary files
 *.tmp
-temp/.claude/
+temp/
+
+# Claude Code
+.claude/

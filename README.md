@@ -19,6 +19,8 @@ Smart multi-language translator for static sites powered by OpenAI. Translate yo
 
 ## Installation
 
+Requires **Node.js 22 or later**.
+
 This package requires **pnpm** for development. For usage, you can run it directly with `npx`:
 
 ```bash
@@ -69,8 +71,9 @@ The `translator.config.json` file supports these options:
 {
   "sourceDir": "./dist",
   "outputDir": "./dist-i18n",
+  "sourceLanguage": "en",
   "targetLanguages": ["es", "fr", "de", "ja"],
-  "openaiModel": "gpt-4o-mini",
+  "openaiModel": "gpt-6-luna",
   "glossary": {
     "es": {
       "Acme Corp": "Acme Corp",
@@ -86,7 +89,8 @@ The `translator.config.json` file supports these options:
   },
   "seo": {
     "injectHreflang": true,
-    "localizeMetaTags": true
+    "localizeMetaTags": true,
+    "baseUrl": "https://example.com"
   },
   "safety": {
     "preserveCodeBlocks": true,
@@ -96,6 +100,26 @@ The `translator.config.json` file supports these options:
 }
 ```
 
+### Source language
+
+Set `sourceLanguage` to the language your site is written in. If omitted, it is detected from the page text and the `lang` attribute.
+
+### URLs and hreflang
+
+Set `seo.baseUrl` to your site's public URL. The generated tags assume that the original pages are served from the site root and translations from `/{language}/` (e.g. `/about/` and `/en/about/`).
+
+- `hreflang` tags are generated per page, and `x-default` points to the original page
+- `canonical` on translated pages is rewritten to point to the translated page itself
+- The original pages are not modified. Add the same `hreflang` tags to them, because search engines require the links to be mutual
+
+### What gets translated
+
+- All visible text in the page body, plus `<title>` and description, keywords, Open Graph and Twitter Card meta tags
+- `alt`, `title`, `placeholder` and `aria-label` attributes, and the labels of submit, reset and button inputs
+- Text properties in JSON-LD, such as `name`, `headline` and `description`
+
+Scripts, styles, SVG, `<pre>` and `<code>` are kept as they are. Add `data-no-translate` to an element to exclude it, or `data-translate` to translate its whole content as one unit.
+
 ## API Key Configuration
 
 Set your OpenAI API key in one of these ways:
@@ -103,6 +127,16 @@ Set your OpenAI API key in one of these ways:
 1. **During setup**: The wizard will save it to `.env`
 2. **Environment variable**: `export OPENAI_API_KEY=sk-...`
 3. **In config file**: Add `"openaiApiKey": "sk-..."` (not recommended)
+
+### Caching
+
+Translations are cached per sentence in `.translator-cache/segments-{language}.json`, so only new or changed text is sent to the API. Changing the model re-translates everything. Changing a glossary term re-translates only the text that contains it. Entries unused for 90 days are removed.
+
+In CI, restore and save this directory between runs.
+
+### Exit codes
+
+The command exits with code 1 if any page could not be translated, for example because of an invalid API key or an exhausted credit balance. The remaining pages are still written. Text that could not be translated within a page is left in the original language and reported as a warning.
 
 ## Advanced Usage
 
@@ -142,9 +176,11 @@ Use different OpenAI models for quality/cost balance:
 
 ```json
 {
-  "openaiModel": "gpt-4o"
+  "openaiModel": "gpt-6.1-terra"
 }
 ```
+
+`gpt-4o` and `gpt-4o-mini` will be shut down by OpenAI on 2027-01-14, and `gpt-4-turbo` was shut down on 2026-10-23. The CLI warns you if your configuration uses one of them.
 
 ## Tips for Best Results
 
@@ -168,6 +204,9 @@ pnpm install
 
 # Build the project
 pnpm run build
+
+# Run the tests (no API calls)
+pnpm test
 
 # Run in development mode
 pnpm run dev
@@ -227,7 +266,7 @@ Ensure your OpenAI API key:
 
 ### Translation Quality
 - Use glossary for consistent brand terms
-- Choose `gpt-4o` for higher quality (higher cost)
+- Choose `gpt-6.1-terra` for higher quality (higher cost)
 - Review and adjust translations as needed
 
 ## Support

@@ -2,7 +2,7 @@
   "sourceDir": "./dist",
   "outputDir": "./dist-i18n",
   "targetLanguages": ["es", "fr", "de", "ja", "zh"],
-  "openaiModel": "gpt-4o-mini",
+  "openaiModel": "gpt-6-luna",
   "glossary": {
     "es": {
       "Sign Up": "Registrarse",
