@@ -19,11 +19,13 @@ export function describeLanguage(code: string): string {
 
 /**
  * 原文の言語を推定する。雛形のまま lang="en" になっている日本語サイトが多いため、
- * lang属性より先に、かなの割合で日本語かどうかを判定する。
+ * lang属性より先に、かなの割合で日本語かどうかを判定する。分からなければ undefined を返す。
  */
-export function detectLanguage(htmlLang: string | undefined, text: string): string {
+export function detectLanguage(htmlLang: string | undefined, text: string): string | undefined {
   const letters = text.match(/\p{L}/gu)?.length ?? 0;
   const kana = text.match(/[\u3041-\u30FA]/g)?.length ?? 0;
   if (letters > 0 && kana / letters > 0.2) return 'ja';
-  return htmlLang?.trim() || 'ja';
+  if (htmlLang?.trim()) return htmlLang.trim();
+  const hangul = text.match(/[\uAC00-\uD7AF]/g)?.length ?? 0;
+  return letters > 0 && hangul / letters > 0.5 ? 'ko' : undefined;
 }

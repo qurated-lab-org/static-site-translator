@@ -223,14 +223,15 @@ async function performDryRun(
     const { mapping, page: context } = await new HtmlProcessor(config).extractTranslatableContent(html);
     const kinds = Array.from(collectKinds(mapping));
     for (const language of config.targetLanguages) {
-      const pending = kinds.filter(([original, kind]) => {
+      const pending: string[] = [];
+      for (const [original, kind] of kinds) {
         const { text } = toSourceText(original, kind, context);
         const id = JSON.stringify([language, context.sourceLanguage, kind, text]);
-        if (known.has(id) || config.glossary?.[language]?.[original] || cache.get(language, kind, text, context.sourceLanguage)) return false;
+        if (known.has(id) || config.glossary?.[language]?.[original] || cache.get(language, kind, text, context.sourceLanguage)) continue;
         known.add(id);
-        return true;
-      });
-      const page = estimateUsage(pending.map(([text]) => text));
+        pending.push(text);
+      }
+      const page = estimateUsage(pending);
       usage.input += page.input;
       usage.output += page.output;
       total += kinds.length;

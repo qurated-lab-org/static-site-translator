@@ -76,3 +76,12 @@ test('読み込めないファイルがあっても、残りを処理したう�
   assert.equal(code, 1);
   assert.ok(exists('out/en/ok.html') && exists('out/en/ng.html') && exists('out/translation-report.json'));
 });
+
+test('--dry-runの見積もりに、送信しない属性の長さを含めない', async () => {
+  const estimate = async href => {
+    const { output } = await runCli(['--dry-run'], translated, dir =>
+      fs.writeFileSync(path.join(dir, 'site/link.html'), `<p>文と<a href="${href}">リンク</a></p>`));
+    return output.match(/Estimated tokens: ~([\d,]+)/)[1];
+  };
+  assert.equal(await estimate('/a'), await estimate(`/${'a'.repeat(4000)}`));
+});

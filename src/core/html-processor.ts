@@ -7,7 +7,7 @@ import { mapJsonLdTexts, serializeJsonLd } from './json-ld';
 import { detectLanguage, isSameLanguage } from '../utils/language';
 
 const TRANSLATABLE_ATTRIBUTES = [
-  { name: 'alt', selector: 'img[alt]' },
+  { name: 'alt', selector: 'img[alt],area[alt],input[type="image"][alt]' },
   { name: 'title', selector: '[title]' },
   { name: 'placeholder', selector: '[placeholder]' },
   { name: 'aria-label', selector: '[aria-label]' },
@@ -25,7 +25,7 @@ export class HtmlProcessor {
   // Dynamic translation texts: original -> key
   private dynamicTexts: Map<string, string>;
   // 処理中のページの原文の言語（設定が無ければHTMLから判定）
-  private pageSourceLanguage: string;
+  private pageSourceLanguage: string | undefined;
 
   constructor(config: TranslatorConfig) {
     this.config = config;
@@ -33,7 +33,7 @@ export class HtmlProcessor {
     this.placeholderIndex = 0;
     this.rscStrings = new Map();
     this.dynamicTexts = new Map();
-    this.pageSourceLanguage = config.sourceLanguage || 'ja';
+    this.pageSourceLanguage = config.sourceLanguage;
   }
 
   private createPlaceholder(content: string): string {
@@ -64,7 +64,7 @@ export class HtmlProcessor {
 
   // ソース言語がCJK系かどうか（RSCペイロード処理の要否判定に使用）
   private get isCjkSource(): boolean {
-    const src = this.config.sourceLanguage || 'ja';
+    const src = (this.config.sourceLanguage || 'ja').split('-')[0] ?? '';
     return ['ja', 'zh', 'ko'].includes(src);
   }
 
@@ -181,6 +181,12 @@ export class HtmlProcessor {
   private protectNoTranslateElements($: cheerio.CheerioAPI): void {
     $('[data-no-translate]').each((_, elem) => {
       const $elem = $(elem);
+      // 文書の骨組みを置き換えると、再パース時に補われて二重になる。<html> は抽出後にまとめて対象外にする
+      if ($elem.is('html')) return;
+      if ($elem.is('body')) {
+        $elem.html(this.createPlaceholder($elem.html() ?? ''));
+        return;
+      }
       const outerHtml = $.html($elem);
       const placeholder = this.createPlaceholder(outerHtml);
       $elem.replaceWith(placeholder);
@@ -345,6 +351,12 @@ export class HtmlProcessor {
     // Extract texts from data-translate-dynamic elements for runtime translation map
     this.extractDynamicTranslations($, translatable, mapping);
 
+    // ページ全体が対象外なら、何も翻訳しない
+    if ($('html').is('[data-no-translate]')) {
+      translatable.length = 0;
+      mapping.clear();
+    }
+
     const page: PageContext = {
       title,
       description: metaDescription,
@@ -404,6 +416,15 @@ export class HtmlProcessor {
         $(elem).attr(`data-translate-attr-${name}`, key);
       });
     }
+
+    $('textarea').each((_, elem) => {
+      const text = $(elem).text();
+      if (!hasLetters(text)) return;
+      const key = `__ATTR_${translatable.length}__`;
+      translatable.push(text);
+      mapping.set(key, text);
+      $(elem).attr('data-translate-textarea', key);
+    });
   }
 
   private applyAttributes($: cheerio.CheerioAPI, translations: Record<string, string>): void {
@@ -415,6 +436,12 @@ export class HtmlProcessor {
         $(elem).removeAttr(marker);
       });
     }
+
+    $('[data-translate-textarea]').each((_, elem) => {
+      const translation = translations[$(elem).attr('data-translate-textarea') ?? ''];
+      if (translation) $(elem).text(translation);
+      $(elem).removeAttr('data-translate-textarea');
+    });
   }
 
   async applyTranslations(
@@ -765,20 +792,21 @@ export class HtmlProcessor {
 
   private rewriteInternalLinks($: cheerio.CheerioAPI, targetLanguage: string): void {
     const prefix = `/${targetLanguage}`;
+    const { baseUrl } = this;
 
     // Rewrite href attributes on <a> tags
     $('a[href]').each((_, elem) => {
       const $elem = $(elem);
       const href = $elem.attr('href') || '';
 
-      if (this.isRewritablePath(href)) {
-        $elem.attr('href', prefix + href);
-      }
+      $elem.attr('href', this.localizeHref(href, prefix));
     });
 
     // Rewrite og:url meta tag
     const ogUrl = $('meta[property="og:url"]').attr('content');
-    if (ogUrl) {
+    if (ogUrl && baseUrl && ogUrl.startsWith(baseUrl)) {
+      $('meta[property="og:url"]').attr('content', this.localizeHref(ogUrl, prefix));
+    } else if (ogUrl) {
       try {
         const url = new URL(ogUrl);
         if (url.pathname !== prefix && !url.pathname.startsWith(`${prefix}/`)) {
@@ -789,6 +817,19 @@ export class HtmlProcessor {
         // skip invalid URLs
       }
     }
+  }
+
+  /** 自サイトのページへのリンクなら、サイトの起点の直後に言語プレフィックスを入れる */
+  private localizeHref(href: string, prefix: string): string {
+    const { baseUrl } = this;
+    const basePath = baseUrl ? new URL(baseUrl).pathname.replace(/\/$/, '') : '';
+    const root = [baseUrl, basePath].find(candidate => candidate && /^([/?#]|$)/.test(href.slice(candidate.length))
+      && href.startsWith(candidate)) ?? '';
+    // サブフォルダで公開しているとき、その外へのリンクは別のサイトとみなす
+    if (!root && basePath) return href;
+    const rest = href.slice(root.length);
+    const sitePath = root && !rest.startsWith('/') ? `/${rest}` : rest;
+    return this.isRewritablePath(sitePath) ? `${root}${prefix}${sitePath}` : href;
   }
 
   /** ページへの内部リンクだけを対象にし、PDFなどのファイル・言語別URL・翻訳対象外のページは除く */
@@ -812,7 +853,7 @@ export class HtmlProcessor {
   }
 
   private isSourceLanguage(language: string): boolean {
-    return isSameLanguage(language, this.pageSourceLanguage);
+    return this.pageSourceLanguage !== undefined && isSameLanguage(language, this.pageSourceLanguage);
   }
 
   private get baseUrl(): string {
@@ -860,11 +901,14 @@ export class HtmlProcessor {
       console.warn('⚠️  seo.baseUrl is not configured. Hreflang tags will use relative paths, which may not be ideal for SEO.');
     }
 
+    // 原文の言語が分からないときは、誤った言語を示さず x-default だけにする
     const source = this.pageSourceLanguage;
-    const languages = [source, ...this.config.targetLanguages.filter(lang => !this.isSourceLanguage(lang))];
+    const languages = this.config.targetLanguages.filter(lang => !this.isSourceLanguage(lang));
+    const sourceUrl = `${this.baseUrl}/${sitePath}`;
     const links = [
+      ...(source ? [[source, sourceUrl]] : []),
       ...languages.map(lang => [lang, this.getPageUrl(lang, sitePath)]),
-      ['x-default', this.getPageUrl(source, sitePath)],
+      ['x-default', sourceUrl],
     ];
 
     for (const [hreflang, href] of links) {

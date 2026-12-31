@@ -102,7 +102,7 @@ The `translator.config.json` file supports these options:
 
 ### Source language
 
-Set `sourceLanguage` to the language your site is written in. If omitted, it is detected from the page text and the `lang` attribute.
+Set `sourceLanguage` to the language your site is written in. If omitted, it is detected from the page text and the `lang` attribute. If neither is conclusive, the original page is listed only as `x-default` in the `hreflang` tags.
 
 ### URLs and hreflang
 

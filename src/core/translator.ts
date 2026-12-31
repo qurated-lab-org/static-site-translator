@@ -204,8 +204,11 @@ export class Translator {
     }
 
     const parsed = JSON.parse(choice?.message?.content || '{}') as { translations?: TranslationItem[] };
+    const received = parsed.translations ?? [];
     const result = new Map<string, string>();
-    for (const { id, text } of parsed.translations ?? []) {
+    for (const { id, text } of received) {
+      // 同じidが複数あると、どれが正しい訳か分からない
+      if (received.filter(item => item.id === id).length > 1) continue;
       const source = sources[id];
       if (!source || !text) continue;
       if (source.kind === BODY && !hasSameMarkup(text, source.text)) continue;

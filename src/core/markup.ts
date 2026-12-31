@@ -52,10 +52,15 @@ export function hasSameMarkup(translation: string, source: string): boolean {
   // タグを除いても残る「<」は、閉じていないタグやコメント。後続の内容を飲み込むので採用しない
   if (/<[a-zA-Z/!?]/.test(translation.replace(TAG_PATTERN, ''))) return false;
   if (createSignature(translation) !== createSignature(source)) return false;
-  return createSignature(reparse(translation)) === createSignature(reparse(source));
+  return createTreeSignature(translation) === createTreeSignature(source);
 }
 
-const reparse = (html: string): string => cheerio.load(html, null, false).html();
+/** 解析後の要素と、その親の組み合わせ。入れ子の逆転や、解析時の補修による増減を見分ける */
+function createTreeSignature(html: string): string {
+  const $ = cheerio.load(html, null, false);
+  const describe = (node: any): string => (node?.name ? `${node.name}${node.attribs?.x ?? ''}` : '');
+  return $('*').toArray().map(element => `${describe(element.parent)}>${describe(element)}`).sort().join();
+}
 
 /** 空の保護部分（アイコン）に文字が入ったことも区別できるようにする */
 const createSignature = (html: string): string => [
