@@ -6,7 +6,7 @@ import { SegmentCache } from '../utils/cache';
 import { DEFAULT_MODEL } from '../utils/config';
 import { describeLanguage } from '../utils/language';
 import { TokenUsage, calculateCost } from '../utils/pricing';
-import { CompactMarkup, compactMarkup, hasSameMarkup, restoreMarkup } from './markup';
+import { CompactMarkup, compactMarkup, hasSameMarkup, hasSameMarkupExceptLineBreaks, restoreMarkup } from './markup';
 
 /** 1ページ・1言語ぶんの翻訳で共有する情報 */
 interface TranslationJob {
@@ -14,6 +14,8 @@ interface TranslationJob {
   page: PageContext;
   /** テキストごとの種類。訳し方の手がかりとして項目に添える */
   kinds: Map<string, string>;
+  /** 改行の数だけが原文と違う訳。再試行しても正確な訳を得られなかったときに使う */
+  nearMisses: Map<string, string>;
   tokensUsed: number;
 }
 
@@ -174,6 +176,10 @@ export class Translator {
       }
     }
 
+    for (const text of texts) {
+      const nearMiss = job.nearMisses.get(text);
+      if (!result.has(text) && nearMiss) result.set(text, nearMiss);
+    }
     return result;
   }
 
@@ -223,7 +229,10 @@ export class Translator {
       if (received.filter(item => item.id === id).length > 1) continue;
       const source = sources[id];
       if (!source || !text) continue;
-      if (source.kind === BODY && !hasSameMarkup(text, source.text)) continue;
+      if (source.kind === BODY && !hasSameMarkup(text, source.text)) {
+        if (hasSameMarkupExceptLineBreaks(text, source.text)) job.nearMisses.set(source.original, text);
+        continue;
+      }
       result.set(source.original, text);
     }
     return result;
@@ -306,7 +315,7 @@ ${this.buildGlossaryPrompt(job.targetLanguage)}${this.buildPagePrompt(job.page)}
     mapping: Map<string, string>,
     page: PageContext = {}
   ): Promise<TranslationOutcome> {
-    const job: TranslationJob = { targetLanguage, page, kinds: collectKinds(mapping), tokensUsed: 0 };
+    const job: TranslationJob = { targetLanguage, page, kinds: collectKinds(mapping), nearMisses: new Map(), tokensUsed: 0 };
     const glossary = this.config.glossary?.[targetLanguage];
     const translated = new Map<string, string>();
     const own: PendingText[] = [];

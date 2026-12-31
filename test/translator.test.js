@@ -136,3 +136,25 @@ test('トークン数を呼び出しごとに集計し、重複して数えな�
   // 入力10・キャッシュ済み6・出力4
   assert.ok(Math.abs(translator.estimateCost() - (10 * 0.10 + 6 * 0.01 + 4 * 0.50) / 1e6) < 1e-12);
 });
+
+test('改行の数だけが違う訳は、再試行しても直らなければ採用する', async () => {
+  const source = '<em class="k">運転</em>は疲れるし、<br class="sp">お酒も飲めない';
+  const { translator, requests } = setup(items => ({ items: items.map(i => ({ id: i.id, text: '<em x="0">Driving</em> is tiring, with no drinks' })) }));
+  const { translations, untranslated } = await run(translator, [source]);
+  assert.deepEqual(Object.values(translations), ['<em class="k">Driving</em> is tiring, with no drinks']);
+  assert.deepEqual(untranslated, []);
+  assert.equal(requests.length, 3);
+});
+
+test('改行もそろった訳が後で得られれば、そちらを採用する', async () => {
+  const { translator, requests } = setup((items, n) => ({ items: items.map(i => ({ id: i.id, text: n === 1 ? 'A B' : 'A<br>B' })) }));
+  const { translations } = await run(translator, ['甲<br>乙']);
+  assert.deepEqual(Object.values(translations), ['A<br>B']);
+  assert.equal(requests.length, 2);
+});
+
+test('改行以外のタグが欠けた訳は、最後まで採用しない', async () => {
+  const { translator } = setup(items => ({ items: items.map(i => ({ id: i.id, text: 'Driving<br>is tiring' })) }));
+  const { untranslated } = await run(translator, ['<em>運転</em>は<br>疲れる']);
+  assert.equal(untranslated.length, 1);
+});

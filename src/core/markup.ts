@@ -62,6 +62,12 @@ function createTreeSignature(html: string): string {
   return $('*').toArray().map(element => `${describe(element.parent)}>${describe(element)}`).sort().join();
 }
 
+/** 改行（<br>）の数や位置の違いを除いて比べる。語順が変わると、訳文では改行が不要になることがある */
+export function hasSameMarkupExceptLineBreaks(translation: string, source: string): boolean {
+  const withoutLineBreaks = (html: string): string => html.replace(/<br\b[^>]*>/gi, '');
+  return hasSameMarkup(withoutLineBreaks(translation), withoutLineBreaks(source));
+}
+
 /** 空の保護部分（アイコン）に文字が入ったことも区別できるようにする */
 const createSignature = (html: string): string => [
   ...(html.match(TAG_PATTERN) ?? []),
