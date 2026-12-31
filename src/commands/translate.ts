@@ -8,8 +8,11 @@ import boxen from 'boxen';
 import { TranslatorConfig, FileTranslationResult, TranslationStats } from '../types';
 import { getModelWarning, loadConfig } from '../utils/config';
 import { CacheManager, cacheFingerprint } from '../utils/cache';
+import { calculateCost, estimateUsage, formatCost } from '../utils/pricing';
 import { Translator } from '../core/translator';
 import { HtmlProcessor } from '../core/html-processor';
+
+type ExtractedContent = Awaited<ReturnType<HtmlProcessor['extractTranslatableContent']>>;
 
 export async function translateCommand(options: {
   config?: string;
@@ -60,7 +63,7 @@ export async function translateCommand(options: {
 
     // Dry run mode
     if (options.dryRun) {
-      await performDryRun(htmlFiles, config);
+      await performDryRun(htmlFiles, sourceDir, config, cacheManager);
       return;
     }
 
@@ -94,7 +97,7 @@ export async function translateCommand(options: {
 
           // Parse HTML once, then translate for all languages in parallel
           const sharedProcessor = new HtmlProcessor(config);
-          let extracted: { translatable: string[]; mapping: Map<string, string>; processedHtml: string } | null = null;
+          let extracted: ExtractedContent | null = null;
 
           // Check if all languages are cached (skip parsing if so)
           const allCached = await Promise.all(
@@ -124,7 +127,6 @@ export async function translateCommand(options: {
 
               if (result.success) {
                 stats.successfulFiles++;
-                if (result.tokensUsed) stats.totalTokens += result.tokensUsed;
               } else {
                 stats.failedFiles++;
               }
@@ -157,6 +159,7 @@ export async function translateCommand(options: {
 
     // Calculate final statistics
     stats.duration = (Date.now() - startTime) / 1000;
+    stats.totalTokens = translator.getTokensUsed();
     stats.estimatedCost = translator.estimateCost();
 
     // Display results
@@ -177,7 +180,7 @@ async function translateFileWithExtracted(
   sourceDir: string,
   htmlContent: string,
   cachedTranslation: string | null,
-  extracted: { translatable: string[]; mapping: Map<string, string>; processedHtml: string } | null,
+  extracted: ExtractedContent | null,
   sharedProcessor: HtmlProcessor,
   config: TranslatorConfig,
   translator: Translator,
@@ -207,9 +210,9 @@ async function translateFileWithExtracted(
       return { source: sourcePath, target: targetPath, language: targetLanguage, success: true };
     }
 
-    const { translatable, mapping, processedHtml } = extracted;
+    const { translatable, mapping, processedHtml, page } = extracted;
 
-    const { translations, untranslated } = await translator.translateTexts(translatable, targetLanguage, mapping);
+    const { translations, untranslated, tokensUsed } = await translator.translateTexts(translatable, targetLanguage, mapping, page);
 
     const translatedHtml = await sharedProcessor.applyTranslations(processedHtml, translations, targetLanguage, htmlFile);
 
@@ -228,7 +231,7 @@ async function translateFileWithExtracted(
       target: targetPath,
       language: targetLanguage,
       success: true,
-      tokensUsed: translator.getTokensUsed(),
+      tokensUsed,
       untranslatedCount: untranslated.length,
     };
 
@@ -245,15 +248,37 @@ async function translateFileWithExtracted(
 
 async function performDryRun(
   htmlFiles: string[],
-  config: TranslatorConfig
+  sourceDir: string,
+  config: TranslatorConfig,
+  cacheManager: CacheManager
 ): Promise<void> {
+  const usage = { input: 0, cachedInput: 0, output: 0 };
+  let cachedCount = 0;
+
+  for (const htmlFile of htmlFiles) {
+    const html = await fs.readFile(path.join(sourceDir, htmlFile), 'utf-8');
+    const { translatable } = await new HtmlProcessor(config).extractTranslatableContent(html);
+    const page = estimateUsage(translatable);
+    for (const language of config.targetLanguages) {
+      if (await cacheManager.get(htmlFile, html, language)) {
+        cachedCount++;
+        continue;
+      }
+      usage.input += page.input;
+      usage.output += page.output;
+    }
+  }
+
+  const cost = calculateCost(config.openaiModel ?? '', usage);
   console.log(boxen(
     chalk.yellow.bold('🔍 DRY RUN MODE\n\n') +
     chalk.white('Files to translate: ') + chalk.cyan(htmlFiles.length) + '\n' +
     chalk.white('Target languages: ') + chalk.cyan(config.targetLanguages.join(', ')) + '\n' +
-    chalk.white('Total operations: ') + chalk.cyan(htmlFiles.length * config.targetLanguages.length) + '\n\n' +
-    chalk.gray('Estimated tokens: ~') + chalk.yellow((htmlFiles.length * 500 * config.targetLanguages.length).toLocaleString()) + '\n' +
-    chalk.gray('Estimated cost: ~$') + chalk.yellow(((htmlFiles.length * 500 * config.targetLanguages.length * 0.00015) / 1000).toFixed(2)),
+    chalk.white('Total operations: ') + chalk.cyan(htmlFiles.length * config.targetLanguages.length) +
+    chalk.gray(` (${cachedCount} cached)`) + '\n\n' +
+    chalk.gray('Estimated tokens: ~') + chalk.yellow((usage.input + usage.output).toLocaleString()) + '\n' +
+    chalk.gray('Estimated cost: ~') + chalk.yellow(formatCost(cost)) + '\n' +
+    chalk.gray('(reasoning tokens are not included)'),
     { padding: 1, margin: 1, borderStyle: 'round' }
   ));
 
@@ -273,7 +298,7 @@ function displayResults(stats: TranslationStats): void {
     chalk.white('Failed: ') + chalk.red(stats.failedFiles) + '\n' +
     chalk.white('Success rate: ') + (successRate >= 80 ? chalk.green : chalk.yellow)(`${successRate}%`) + '\n\n' +
     chalk.white('Tokens used: ') + chalk.cyan(stats.totalTokens.toLocaleString()) + '\n' +
-    chalk.white('Estimated cost: ') + chalk.yellow(`$${stats.estimatedCost.toFixed(4)}`) + '\n' +
+    chalk.white('Estimated cost: ') + chalk.yellow(formatCost(stats.estimatedCost)) + '\n' +
     chalk.white('Duration: ') + chalk.cyan(`${stats.duration.toFixed(1)}s`),
     { padding: 1, margin: 1, borderStyle: 'round' }
   ));

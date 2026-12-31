@@ -112,6 +112,14 @@ Set `seo.baseUrl` to your site's public URL. The generated tags assume that the 
 - `canonical` on translated pages is rewritten to point to the translated page itself
 - The original pages are not modified. Add the same `hreflang` tags to them, because search engines require the links to be mutual
 
+### What gets translated
+
+- All visible text in the page body, plus `<title>` and description, keywords, Open Graph and Twitter Card meta tags
+- `alt`, `title`, `placeholder` and `aria-label` attributes, and the labels of submit, reset and button inputs
+- Text properties in JSON-LD, such as `name`, `headline` and `description`
+
+Scripts, styles, SVG, `<pre>` and `<code>` are kept as they are. Add `data-no-translate` to an element to exclude it, or `data-translate` to translate its whole content as one unit.
+
 ## API Key Configuration
 
 Set your OpenAI API key in one of these ways:

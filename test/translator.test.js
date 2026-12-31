@@ -16,7 +16,7 @@ function setup(respond, config = {}) {
     if (result instanceof Error) throw result;
     return {
       choices: [{ finish_reason: result.finish ?? 'stop', message: { content: JSON.stringify({ translations: result.items }) } }],
-      usage: { total_tokens: 1 },
+      usage: { prompt_tokens: 8, completion_tokens: 2, total_tokens: 10, prompt_tokens_details: { cached_tokens: 3 } },
     };
   } } } };
   return { translator, requests };
@@ -83,4 +83,44 @@ test('モデルの世代に合ったパラメータを送る', async () => {
   await run(legacy.translator, ['一']);
   assert.equal(legacy.requests[0].temperature, 0.3);
   assert.equal(legacy.requests[0].reasoning_effort, undefined);
+});
+
+test('タグが欠けた訳は採用せず再翻訳する', async () => {
+  const { translator, requests } = setup((items, n) => ({ items: items.map(i => ({ id: i.id, text: n === 1 ? 'Click here' : i.text.replace('こちら', 'here') })) }));
+  const { translations } = await run(translator, ['<a href="/x?a=1&amp;b=2" class="btn">こちら</a>']);
+  assert.deepEqual(Object.values(translations), ['<a href="/x?a=1&amp;b=2" class="btn">here</a>']);
+  assert.equal(requests.length, 2);
+});
+
+test('属性はAPIに送らず、語順が変わっても正しいタグに戻す', async () => {
+  const { translator, requests } = setup(items => ({ items: items.map(i => {
+    const [a, b] = i.text.match(/<a [^>]*>.<\/a>/g);
+    return { id: i.id, text: `${b} and ${a}` };
+  }) }));
+  const { translations } = await run(translator, ['<a href="/1">甲</a>と<a href="/2">乙</a>']);
+  assert.deepEqual(Object.values(translations), ['<a href="/2">乙</a> and <a href="/1">甲</a>']);
+  assert.ok(!requests[0].messages[1].content.includes('href'));
+});
+
+test('題名など素のテキスト中の < はタグとして扱わない', async () => {
+  const { translator } = setup(items => ({ items: items.map(i => ({ id: i.id, text: '確認 <実体>' })) }));
+  const { translations } = await translator.translateTexts(['Check <Entities>'], 'ja', new Map([['__TITLE__', 'Check <Entities>']]));
+  assert.equal(translations.__TITLE__, '確認 <実体>');
+});
+
+test('ページの文脈と、項目ごとの種類を伝える', async () => {
+  const { translator, requests } = setup(all);
+  await translator.translateTexts(['題', '文'], 'en', new Map([['__TITLE__', '題'], ['__BLOCK_1__', '文']]), { title: '題名X', description: '説明Y' });
+  assert.match(requests[0].messages[0].content, /題名X[\s\S]*説明Y/);
+  const user = requests[0].messages[1].content;
+  assert.deepEqual(JSON.parse(user.slice(user.indexOf('['))).map(i => i.kind), ['page title', 'body']);
+});
+
+test('トークン数を呼び出しごとに集計し、重複して数えない', async () => {
+  const { translator } = setup(all, { openaiModel: 'gpt-6-luna' });
+  assert.equal((await run(translator, ['一'])).tokensUsed, 10);
+  assert.equal((await run(translator, ['二'])).tokensUsed, 10);
+  assert.equal(translator.getTokensUsed(), 20);
+  // 入力10・キャッシュ済み6・出力4
+  assert.ok(Math.abs(translator.estimateCost() - (10 * 0.10 + 6 * 0.01 + 4 * 0.50) / 1e6) < 1e-12);
 });

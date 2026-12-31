@@ -26,6 +26,12 @@ export interface TranslatorConfig {
   };
 }
 
+/** 訳語を選ぶ手がかりとしてAIに伝えるページの情報 */
+export interface PageContext {
+  title?: string;
+  description?: string;
+}
+
 export interface TranslationCache {
   hash: string;
   translations: Record<string, string>;
@@ -47,7 +53,7 @@ export interface TranslationStats {
   successfulFiles: number;
   failedFiles: number;
   totalTokens: number;
-  estimatedCost: number;
+  estimatedCost: number | null;
   duration: number;
 }
 

@@ -4,7 +4,7 @@ import * as path from 'path';
 import { TranslationCache, TranslatorConfig } from '../types';
 
 // プロンプトやHTML処理を変えて訳や出力が変わるときに上げる
-const CACHE_VERSION = 2;
+const CACHE_VERSION = 3;
 
 /** 出力に影響する設定だけをまとめた文字列。変わるとキャッシュが無効になる */
 export function cacheFingerprint(config: TranslatorConfig, language: string): string {

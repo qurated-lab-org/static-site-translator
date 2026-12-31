@@ -1,6 +1,16 @@
 import * as cheerio from 'cheerio';
-import { TranslatorConfig } from '../types';
+import { PageContext, TranslatorConfig } from '../types';
+import { BlockExtractor, applyBlockTranslations, hasLetters } from './block-extractor';
+import { mapJsonLdTexts, serializeJsonLd } from './json-ld';
 import { detectLanguage, isSameLanguage } from '../utils/language';
+
+const TRANSLATABLE_ATTRIBUTES = [
+  { name: 'alt', selector: 'img[alt]' },
+  { name: 'title', selector: '[title]' },
+  { name: 'placeholder', selector: '[placeholder]' },
+  { name: 'aria-label', selector: '[aria-label]' },
+  { name: 'value', selector: 'input[type="submit"][value],input[type="button"][value],input[type="reset"][value]' },
+];
 
 export class HtmlProcessor {
   private config: TranslatorConfig;
@@ -166,6 +176,7 @@ export class HtmlProcessor {
     translatable: string[];
     mapping: Map<string, string>;
     processedHtml: string;
+    page: PageContext;
   }> {
     const $ = cheerio.load(html, { decodeEntities: false } as any);
     const translatable: string[] = [];
@@ -179,11 +190,15 @@ export class HtmlProcessor {
     this.pageSourceLanguage = this.config.sourceLanguage
       || detectLanguage($('html').attr('lang'), $('body').clone().find('script,style').remove().end().text());
 
+    // Must run before scripts are protected
+    this.extractJsonLd($, translatable, mapping);
+
     // Replace elements that should not be translated with placeholders
     // Note: Next.js RSC payload scripts (self.__next_f.push) are handled separately
     if (this.config.safety?.preserveScripts !== false) {
       $('script').each((_, elem) => {
         const $elem = $(elem);
+        if ($elem.attr('data-json-ld') !== undefined) return;
         const content = $elem.html() || '';
         // RSC payload scripts need special handling - mark them but don't protect yet
         if (content.includes('self.__next_f.push')) {
@@ -298,60 +313,14 @@ export class HtmlProcessor {
       mapping.set(key, twitterImageAlt);
     }
 
-    // Extract translatable text from JSON-LD structured data
-    $('script[type="application/ld+json"]').each((index, elem) => {
-      const $elem = $(elem);
-      const jsonContent = $elem.html();
-      if (jsonContent) {
-        try {
-          const jsonData = JSON.parse(jsonContent);
-          const key = `__JSON_LD_${index}__`;
-          translatable.push(JSON.stringify(jsonData));
-          mapping.set(key, jsonContent);
-        } catch (e) {
-          // Skip invalid JSON
-        }
-      }
-    });
+    this.extractAttributes($, translatable, mapping);
 
-    // Extract translatable text from alt attributes
-    $('img[alt]').each((index, elem) => {
-      const $elem = $(elem);
-      const alt = $elem.attr('alt');
-      if (alt && alt.trim()) {
-        const key = `__IMG_ALT_${index}__`;
-        translatable.push(alt);
-        mapping.set(key, alt);
-        $elem.attr('data-alt-key', key);
-      }
-    });
-
-    // Extract translatable text from title attributes
-    $('[title]').each((index, elem) => {
-      const $elem = $(elem);
-      const titleAttr = $elem.attr('title');
-      if (titleAttr && titleAttr.trim()) {
-        const key = `__TITLE_ATTR_${index}__`;
-        translatable.push(titleAttr);
-        mapping.set(key, titleAttr);
-        $elem.attr('data-title-key', key);
-      }
-    });
-
-    // Extract translatable text from placeholder attributes
-    $('[placeholder]').each((index, elem) => {
-      const $elem = $(elem);
-      const placeholder = $elem.attr('placeholder');
-      if (placeholder && placeholder.trim()) {
-        const key = `__PLACEHOLDER_KEY_${index}__`;
-        translatable.push(placeholder);
-        mapping.set(key, placeholder);
-        $elem.attr('data-placeholder-key', key);
-      }
-    });
-
-    // Extract block-level elements with their innerHTML (NEW APPROACH)
-    this.extractBlockElements($, $('body'), translatable, mapping);
+    new BlockExtractor($, this.placeholderMap, html => {
+      const key = `__BLOCK_${translatable.length}__`;
+      translatable.push(html);
+      mapping.set(key, html);
+      return key;
+    }).extract();
 
     // Extract text strings from Next.js RSC payload scripts (CJK source only)
     if (this.isCjkSource) {
@@ -364,172 +333,66 @@ export class HtmlProcessor {
     // Return processed HTML with placeholders
     const processedHtml = $.html();
 
-    return { translatable, mapping, processedHtml };
+    return { translatable, mapping, processedHtml, page: { title, description: metaDescription } };
   }
 
-  private extractBlockElements(
-    $: cheerio.CheerioAPI,
-    element: cheerio.Cheerio<any>,
-    translatable: string[],
-    mapping: Map<string, string>
-  ): void {
-    // Block-level elements that should be translated as a whole
-    const blockElements = [
-      'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
-      'li', 'td', 'th', 'dt', 'dd',
-      'blockquote', 'aside', 'figcaption', 'caption',
-      'label', 'legend', 'summary',
-      'button',
-    ];
-
-    const blockSelector = blockElements.join(',');
-
-    // Also translate elements explicitly marked with data-translate attribute
-    element.find('[data-translate]').each((index, elem) => {
+  /** 翻訳する文字列を登録し、適用時に見分けられるよう <script> に印を付ける */
+  private extractJsonLd($: cheerio.CheerioAPI, translatable: string[], mapping: Map<string, string>): void {
+    $('script[type="application/ld+json"]').each((scriptIndex, elem) => {
       const $elem = $(elem);
-      if ($elem.attr('data-translate-key')) return;
-      const innerHTML = $elem.html();
-      if (!innerHTML) return;
-      const textContent = $elem.text().trim();
-      if (!textContent || textContent.match(/^__SKIP_PLACEHOLDER_\d+__$/)) return;
-      if (innerHTML.match(/^__SKIP_PLACEHOLDER_\d+__$/)) return;
-      const key = `__BLOCK_${translatable.length}__`;
-      translatable.push(innerHTML);
-      mapping.set(key, innerHTML);
-      $elem.attr('data-translate-key', key);
-    });
-
-    element.find(blockSelector).each((index, elem) => {
-      const $elem = $(elem);
-
-      // Skip if this element is already marked (avoid duplicates)
-      if ($elem.attr('data-translate-key')) {
-        return;
+      if ($elem.closest('[data-no-translate]').length > 0) return;
+      let data: unknown;
+      try {
+        data = JSON.parse($elem.html() || '');
+      } catch {
+        return; // 不正なJSONは通常のスクリプトとして保護する
       }
-
-      // Skip if this element contains block children (to avoid duplicates with nested blocks)
-      const hasBlockChildren = $elem.find(blockSelector).length > 0;
-      if (hasBlockChildren) {
-        return;
-      }
-
-      const innerHTML = $elem.html();
-      if (!innerHTML) return;
-
-      // Check if this element has meaningful text content
-      const textContent = $elem.text().trim();
-      if (!textContent || textContent.match(/^__SKIP_PLACEHOLDER_\d+__$/)) {
-        return;
-      }
-
-      // Check if this element contains only placeholder (skip it)
-      if (innerHTML.match(/^__SKIP_PLACEHOLDER_\d+__$/)) {
-        return;
-      }
-
-      // Generate unique key for this block
-      const key = `__BLOCK_${translatable.length}__`;
-      translatable.push(innerHTML);
-      mapping.set(key, innerHTML);
-
-      // Mark this element with data attribute for later replacement
-      $elem.attr('data-translate-key', key);
-    });
-
-    // Also translate standalone <a> elements that are not already inside a block element
-    // (e.g. CTA buttons like <a class="btn-tour-apply">ツアーを申し込む</a>)
-    element.find('a').each((index, elem) => {
-      const $elem = $(elem);
-
-      // Skip if already marked
-      if ($elem.attr('data-translate-key')) return;
-
-      // Skip if inside a block element (already covered above)
-      if ($elem.closest(blockSelector).length > 0) return;
-
-      const innerHTML = $elem.html();
-      if (!innerHTML) return;
-
-      const textContent = $elem.text().trim();
-      if (!textContent || textContent.match(/^__SKIP_PLACEHOLDER_\d+__$/)) return;
-      if (innerHTML.match(/^__SKIP_PLACEHOLDER_\d+__$/)) return;
-
-      // Skip if the anchor contains placeholder(s) — means it has non-translatable
-      // children (e.g. <img data-no-translate>) that would confuse the translator
-      if (innerHTML.includes('__SKIP_PLACEHOLDER_')) return;
-
-      // Skip if the anchor contains block-level children (complex structure)
-      if ($elem.find(blockSelector).length > 0) return;
-      // Skip if contains img/picture (SVG is ok — it gets placeholder-replaced)
-      if ($elem.find('img,picture').length > 0) return;
-
-      const key = `__BLOCK_${translatable.length}__`;
-      translatable.push(innerHTML);
-      mapping.set(key, innerHTML);
-      $elem.attr('data-translate-key', key);
-    });
-
-    // Also translate direct text nodes inside <a> elements that were skipped
-    // because they contain SVG placeholders (e.g. LINE button with SVG icon + text)
-    element.find('a').each((index, elem) => {
-      const $elem = $(elem);
-      if ($elem.attr('data-translate-key')) return;
-      if ($elem.closest('[data-translate-key]').length > 0) return;
-      $elem.contents().each((_, node) => {
-        if (node.type !== 'text') return;
-        const text = $(node).text().trim();
-        if (!text || text.match(/^__SKIP_PLACEHOLDER_\d+__$/)) return;
-        const key = `__TEXT_${translatable.length}__`;
+      let index = 0;
+      mapJsonLdTexts(data, text => {
         translatable.push(text);
-        mapping.set(key, text);
-        // Replace text node with a keyed placeholder span
-        $(node).replaceWith(`<span data-translate-key="${key}">${text}</span>`);
+        mapping.set(`__JSON_LD_${scriptIndex}_${index++}__`, text);
+        return text;
       });
-    });
-
-    // Also translate text-only <span> elements inside <a> that were skipped above
-    // (e.g. <span class="line-text">お問い合わせ</span>)
-    element.find('a span').each((index, elem) => {
-      const $elem = $(elem);
-      if ($elem.attr('data-translate-key')) return;
-      if ($elem.closest('[data-translate-key]').length > 0) return;
-      const text = $elem.text().trim();
-      if (!text || text.match(/^__SKIP_PLACEHOLDER_\d+__$/)) return;
-      if ($elem.find(blockSelector).length > 0) return;
-      const innerHTML = $elem.html();
-      if (!innerHTML || innerHTML.includes('__SKIP_PLACEHOLDER_')) return;
-      const key = `__BLOCK_${translatable.length}__`;
-      translatable.push(innerHTML);
-      mapping.set(key, innerHTML);
-      $elem.attr('data-translate-key', key);
+      if (index > 0) $elem.attr('data-json-ld', String(scriptIndex));
     });
   }
 
-  private extractTextNodes(
-    $: cheerio.CheerioAPI,
-    element: cheerio.Cheerio<any>,
-    translatable: string[],
-    mapping: Map<string, string>
-  ): void {
-    element.contents().each((index, node) => {
-      if (node.type === 'text') {
-        const text = $(node).text();
-        const trimmed = text.trim();
-        if (trimmed && !trimmed.match(/^__SKIP_PLACEHOLDER_\d+__$/)) {
-          const key = `__TEXT_${translatable.length}__`;
-          translatable.push(trimmed);
-          mapping.set(key, trimmed);
-        }
-      } else if (node.type === 'tag') {
-        const $node = $(node);
-        const tagName = node.name.toLowerCase();
-
-        // Skip certain elements
-        if (!['script', 'style', 'pre', 'code'].includes(tagName)) {
-          this.extractTextNodes($, $node, translatable, mapping);
-        }
-      }
+  private applyJsonLd($: cheerio.CheerioAPI, translations: Record<string, string>): void {
+    $('script[data-json-ld]').each((_, elem) => {
+      const $elem = $(elem);
+      const scriptIndex = $elem.attr('data-json-ld');
+      let index = 0;
+      const translated = mapJsonLdTexts(
+        JSON.parse($elem.html() || ''),
+        text => translations[`__JSON_LD_${scriptIndex}_${index++}__`] || text
+      );
+      $elem.html(serializeJsonLd(translated));
+      $elem.removeAttr('data-json-ld');
     });
+  }
+
+  private extractAttributes($: cheerio.CheerioAPI, translatable: string[], mapping: Map<string, string>): void {
+    for (const { name, selector } of TRANSLATABLE_ATTRIBUTES) {
+      $(selector).each((_, elem) => {
+        const value = $(elem).attr(name) ?? '';
+        if (!hasLetters(value)) return;
+        const key = `__ATTR_${translatable.length}__`;
+        translatable.push(value);
+        mapping.set(key, value);
+        $(elem).attr(`data-translate-attr-${name}`, key);
+      });
+    }
+  }
+
+  private applyAttributes($: cheerio.CheerioAPI, translations: Record<string, string>): void {
+    for (const { name } of TRANSLATABLE_ATTRIBUTES) {
+      const marker = `data-translate-attr-${name}`;
+      $(`[${marker}]`).each((_, elem) => {
+        const translation = translations[$(elem).attr(marker) ?? ''];
+        if (translation) $(elem).attr(name, translation);
+        $(elem).removeAttr(marker);
+      });
+    }
   }
 
   async applyTranslations(
@@ -585,52 +448,11 @@ export class HtmlProcessor {
       $('meta[name="twitter:image:alt"]').attr('content', translations['__TWITTER_IMAGE_ALT__']);
     }
 
-    // Apply JSON-LD structured data translations
-    $('script[type="application/ld+json"]').each((index, elem) => {
-      const key = `__JSON_LD_${index}__`;
-      if (translations[key]) {
-        try {
-          // Parse the translated JSON string and re-stringify with proper formatting
-          const translatedData = JSON.parse(translations[key]);
-          $(elem).html(JSON.stringify(translatedData));
-        } catch (e) {
-          // Skip if translation resulted in invalid JSON
-        }
-      }
-    });
+    this.applyJsonLd($, translations);
 
-    // Apply alt attribute translations
-    $('img[data-alt-key]').each((_, elem) => {
-      const $elem = $(elem);
-      const key = $elem.attr('data-alt-key');
-      if (key && translations[key]) {
-        $elem.attr('alt', translations[key]);
-      }
-      $elem.removeAttr('data-alt-key');
-    });
-
-    // Apply title attribute translations
-    $('[data-title-key]').each((_, elem) => {
-      const $elem = $(elem);
-      const key = $elem.attr('data-title-key');
-      if (key && translations[key]) {
-        $elem.attr('title', translations[key]);
-      }
-      $elem.removeAttr('data-title-key');
-    });
-
-    // Apply placeholder attribute translations
-    $('[data-placeholder-key]').each((_, elem) => {
-      const $elem = $(elem);
-      const key = $elem.attr('data-placeholder-key');
-      if (key && translations[key]) {
-        $elem.attr('placeholder', translations[key]);
-      }
-      $elem.removeAttr('data-placeholder-key');
-    });
-
-    // Apply block-level element translations (NEW APPROACH)
-    this.applyBlockTranslations($, translations);
+    // Blocks first: translated blocks may contain elements with translatable attributes
+    applyBlockTranslations($, translations);
+    this.applyAttributes($, translations);
 
     // Apply translations to Next.js RSC payload scripts
     this.applyRscPayloadTranslations($, translations);
@@ -660,25 +482,6 @@ export class HtmlProcessor {
     result = this.restorePlaceholders(result);
 
     return result;
-  }
-
-  private applyBlockTranslations(
-    $: cheerio.CheerioAPI,
-    translations: Record<string, string>
-  ): void {
-    // Find all elements marked with data-translate-key
-    $('[data-translate-key]').each((_, elem) => {
-      const $elem = $(elem);
-      const key = $elem.attr('data-translate-key');
-
-      if (key && translations[key]) {
-        // Replace innerHTML with translated HTML
-        $elem.html(translations[key]);
-      }
-      // Remove the data attributes after translation
-      $elem.removeAttr('data-translate-key');
-      $elem.removeAttr('data-translate');
-    });
   }
 
   // 値を再帰的に走査して翻訳を適用する
@@ -916,36 +719,6 @@ export class HtmlProcessor {
         $elem.html(newContent);
       }
     }
-  }
-
-  private replaceTextNodes(
-    $: cheerio.CheerioAPI,
-    element: cheerio.Cheerio<any>,
-    translations: Record<string, string>,
-    textIndex: number
-  ): number {
-    element.contents().each((_, node) => {
-      if (node.type === 'text') {
-        const text = $(node).text();
-        const trimmed = text.trim();
-        if (trimmed && !trimmed.match(/^__SKIP_PLACEHOLDER_\d+__$/)) {
-          const key = `__TEXT_${textIndex}__`;
-          if (translations[key]) {
-            // Preserve original whitespace
-            const leadingSpace = text.match(/^\s*/)?.[0] || '';
-            const trailingSpace = text.match(/\s*$/)?.[0] || '';
-            $(node).replaceWith(leadingSpace + translations[key] + trailingSpace);
-          }
-          textIndex++;
-        }
-      } else if (node.type === 'tag') {
-        const tagName = node.name.toLowerCase();
-        if (!['script', 'style', 'pre', 'code'].includes(tagName)) {
-          textIndex = this.replaceTextNodes($, $(node), translations, textIndex);
-        }
-      }
-    });
-    return textIndex;
   }
 
   private injectDynamicTranslationsScript(
