@@ -1,6 +1,6 @@
 import * as fs from 'fs-extra';
 import * as path from 'path';
-import { glob } from 'glob';
+import { escape, glob } from 'glob';
 import chalk from 'chalk';
 import ora from 'ora';
 import pLimit from 'p-limit';
@@ -47,7 +47,7 @@ export async function translateCommand(options: {
     const sourceDir = path.resolve(config.sourceDir);
     const htmlFiles = await glob('**/*.html', {
       cwd: sourceDir,
-      ignore: config.ignorePaths || [],
+      ignore: [...(config.ignorePaths || []), ...getOwnOutputPatterns(config, sourceDir)],
     });
 
     if (htmlFiles.length === 0) {
@@ -146,6 +146,14 @@ export async function translateCommand(options: {
     spinner.fail(`Error: ${error instanceof Error ? error.message : 'Unknown error'}`);
     process.exit(1);
   }
+}
+
+/** 出力先が原文のフォルダの中にあるとき、前回の出力をもう一度翻訳しないよう除外する */
+function getOwnOutputPatterns(config: TranslatorConfig, sourceDir: string): string[] {
+  return config.targetLanguages
+    .map(language => path.relative(sourceDir, path.resolve(config.outputDir, language)))
+    .filter(relative => relative && !relative.startsWith('..') && !path.isAbsolute(relative))
+    .map(relative => `${escape(relative.split(path.sep).join('/'))}/**`);
 }
 
 function printProgress(htmlFile: string, result: FileTranslationResult, stats: TranslationStats, verbose: boolean): void {

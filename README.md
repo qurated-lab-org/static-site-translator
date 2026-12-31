@@ -112,7 +112,7 @@ Set `seo.baseUrl` to your site's public URL. The generated tags assume that the 
 - Relative links to files and to pages that are not translated, and relative paths of images, stylesheets and scripts, are adjusted so that they still point to the original files. Paths built in JavaScript or external CSS are not changed
 - Links to pages matched by `ignorePaths` keep their URL. If your site already has pages in another language that is not in `targetLanguages` (e.g. `/de/`), add `de/**` to `ignorePaths`
 - `canonical` on translated pages is rewritten to point to the translated page itself
-- The original pages are not modified. Add the same `hreflang` tags to them, because search engines require the links to be mutual
+- The original pages are not modified, and output from a previous run is never translated again, even if `outputDir` is inside `sourceDir`. Add the same `hreflang` tags to them, because search engines require the links to be mutual
 
 ### What gets translated
 

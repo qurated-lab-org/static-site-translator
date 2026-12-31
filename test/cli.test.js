@@ -86,3 +86,21 @@ test('--dry-runの見積もりに、送信しない属性の長さを含めな�
   };
   assert.equal(await estimate('/a'), await estimate(`/${'a'.repeat(4000)}`));
 });
+
+for (const [outputDir, english] of [['site', 'site/en'], ['site/i18n', 'site/i18n/en'], ['./site/', 'site/en']]) {
+  test(`出力先が原文のフォルダの中でも、前回の出力を翻訳しない（${outputDir}）`, async () => {
+    const { code, output, exists } = await runCli([], translated, dir => {
+      const file = path.join(dir, 'translator.config.json');
+      fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file)), outputDir }));
+      fs.mkdirSync(path.join(dir, english, 'sub'), { recursive: true });
+      fs.writeFileSync(path.join(dir, english, 'sub/old.html'), '<p>前回の出力</p>');
+      // 出力先と名前が似ているだけのフォルダは、原文として翻訳する
+      fs.mkdirSync(path.join(dir, 'site/entry'));
+      fs.writeFileSync(path.join(dir, 'site/entry/index.html'), '<p>原文</p>');
+    });
+    assert.equal(code, 0);
+    assert.match(output, /Found 3 HTML files/);
+    assert.ok(exists(`${english}/ok.html`) && exists(`${english}/entry/index.html`));
+    assert.ok(!exists(`${english}/en/sub/old.html`) && !exists(`${english}/${path.relative('site', english)}/sub/old.html`));
+  });
+}
