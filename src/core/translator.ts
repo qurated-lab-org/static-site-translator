@@ -350,7 +350,9 @@ ${this.buildGlossaryPrompt(job.targetLanguage)}${this.buildPagePrompt(job.page)}
       const translation = translated.get(originalText);
       if (!translation) untranslated.add(originalText);
       // 本文と同じ文は本文（HTML）として訳しているので、題名や属性に使うときは素の文字に戻す
-      const isHtmlForPlainText = describeKind(key) !== BODY && job.kinds.get(originalText) === BODY;
+      // 原文にタグや実体参照がある場合は、もともとHTMLとして書かれているので変えない（JSON-LDの <br> など）
+      const isHtmlForPlainText = describeKind(key) !== BODY && job.kinds.get(originalText) === BODY
+        && !/<[a-zA-Z/!]|&#?\w+;/.test(originalText);
       translations[key] = translation && isHtmlForPlainText ? decodeHtml(translation) : translation || originalText;
     }
 

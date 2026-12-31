@@ -57,3 +57,16 @@ test('baseが外部サイトを指すなら、相対リンクは書き換えな�
   const out = await processPage(wrap('<a href="about/">文</a>', '<base href="https://outside.example/">'));
   assert.ok(out.includes('<a href="about/">') && out.includes('<base href="https://outside.example/">'));
 });
+
+test('HTMLを含むJSON-LDの文が本文と同じでも、タグや実体参照を保つ', async () => {
+  const translator = new Translator({ openaiApiKey: 'x', targetLanguages: ['en'] });
+  translator.openai = { chat: { completions: { create: async req => {
+    const user = req.messages[1].content;
+    const items = JSON.parse(user.slice(user.indexOf('[')));
+    return { choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ translations: items.map(i => ({ id: i.id, text: i.text.replace(/甲|乙/g, 'T') })) }) } }] };
+  } } } };
+  for (const text of ['甲<br>乙', '甲 &amp; 乙']) {
+    const { translations } = await translator.translateTexts([text], 'en', new Map([['__JSON_LD_0_0__', text], ['__BLOCK_1__', text]]));
+    assert.equal(translations.__JSON_LD_0_0__, text.replace(/甲|乙/g, 'T'));
+  }
+});
