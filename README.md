@@ -128,6 +128,16 @@ Set your OpenAI API key in one of these ways:
 2. **Environment variable**: `export OPENAI_API_KEY=sk-...`
 3. **In config file**: Add `"openaiApiKey": "sk-..."` (not recommended)
 
+### Caching
+
+Translations are cached per sentence in `.translator-cache/segments-{language}.json`, so only new or changed text is sent to the API. Changing the model re-translates everything. Changing a glossary term re-translates only the text that contains it. Entries unused for 90 days are removed.
+
+In CI, restore and save this directory between runs.
+
+### Exit codes
+
+The command exits with code 1 if any page could not be translated, for example because of an invalid API key or an exhausted credit balance. The remaining pages are still written. Text that could not be translated within a page is left in the original language and reported as a warning.
+
 ## Advanced Usage
 
 ### Glossary Management

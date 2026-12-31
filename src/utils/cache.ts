@@ -1,148 +1,124 @@
 import * as crypto from 'crypto';
 import * as fs from 'fs-extra';
 import * as path from 'path';
-import { TranslationCache, TranslatorConfig } from '../types';
+import { TranslatorConfig } from '../types';
+import { DEFAULT_MODEL } from './config';
 
-// プロンプトやHTML処理を変えて訳や出力が変わるときに上げる
-const CACHE_VERSION = 3;
+// プロンプトを変えて訳が変わるときに上げる
+const CACHE_VERSION = 4;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_UNUSED_DAYS = 90;
+// 0.1.x がページ単位で保存していたファイル
+const LEGACY_FILE_PATTERN = /^[0-9a-f]{32}\.json$/;
 
-/** 出力に影響する設定だけをまとめた文字列。変わるとキャッシュが無効になる */
-export function cacheFingerprint(config: TranslatorConfig, language: string): string {
-  return JSON.stringify([
-    CACHE_VERSION,
-    config.openaiModel,
-    config.sourceLanguage,
-    config.targetLanguages,
-    config.glossary?.[language],
-    config.ignorePaths,
-    config.seo,
-    config.safety,
-  ]);
+interface CachedSegment {
+  text: string;
+  /** 最後に使った日（1970-01-01からの日数） */
+  usedOn: number;
 }
 
-export class CacheManager {
-  private cacheDir: string;
-  private enabled: boolean;
-  private fingerprint: (language: string) => string;
+/**
+ * 文単位の翻訳キャッシュ。同じ文であればページが違っても、ページの他の部分が変わっても再利用する。
+ * 言語ごとに1ファイル（segments-{言語}.json）へ保存する。
+ */
+export class SegmentCache {
+  private readonly directory: string;
+  private readonly enabled: boolean;
+  private readonly today: number;
+  private readonly segments = new Map<string, Map<string, CachedSegment>>();
+  private readonly changedLanguages = new Set<string>();
 
-  constructor(cacheDir: string, enabled: boolean, fingerprint: (language: string) => string) {
-    this.cacheDir = cacheDir;
-    this.enabled = enabled;
-    this.fingerprint = fingerprint;
+  constructor(private readonly config: TranslatorConfig, now: number = Date.now()) {
+    this.directory = config.cache?.directory || '.translator-cache';
+    this.enabled = config.cache?.enabled !== false;
+    this.today = Math.floor(now / DAY_MS);
   }
 
-  async initialize(): Promise<void> {
-    if (this.enabled) {
-      await fs.ensureDir(this.cacheDir);
-    }
-  }
-
-  private generateHash(content: string): string {
-    return crypto.createHash('md5').update(content).digest('hex');
-  }
-
-  private getCacheFilePath(sourceFile: string, language: string): string {
-    const hash = this.generateHash(`${sourceFile}-${language}`);
-    return path.join(this.cacheDir, `${hash}.json`);
-  }
-
-  async get(
-    sourceFile: string,
-    content: string,
-    language: string
-  ): Promise<string | null> {
-    if (!this.enabled) return null;
-
-    const cacheFile = this.getCacheFilePath(sourceFile, language);
-
-    try {
-      if (await fs.pathExists(cacheFile)) {
-        const cache: TranslationCache = await fs.readJson(cacheFile);
-        const contentHash = this.generateHash(`${this.fingerprint(language)}\n${content}`);
-
-        // Check if content hasn't changed
-        if (cache.hash === contentHash && cache.translations[language]) {
-          return cache.translations[language];
-        }
-      }
-    } catch (error) {
-      // Cache miss or error, continue without cache
-      console.warn(`Cache read error for ${sourceFile}: ${error}`);
-    }
-
-    return null;
-  }
-
-  async set(
-    sourceFile: string,
-    content: string,
-    language: string,
-    translation: string
-  ): Promise<void> {
+  initialize(): void {
     if (!this.enabled) return;
-
-    const cacheFile = this.getCacheFilePath(sourceFile, language);
-    const contentHash = this.generateHash(`${this.fingerprint(language)}\n${content}`);
-
-    let cache: TranslationCache;
-
-    try {
-      if (await fs.pathExists(cacheFile)) {
-        cache = await fs.readJson(cacheFile);
-      } else {
-        cache = {
-          hash: contentHash,
-          translations: {},
-          timestamp: Date.now(),
-        };
-      }
-    } catch (error) {
-      cache = {
-        hash: contentHash,
-        translations: {},
-        timestamp: Date.now(),
-      };
-    }
-
-    cache.hash = contentHash;
-    cache.translations[language] = translation;
-    cache.timestamp = Date.now();
-
-    try {
-      await fs.writeJson(cacheFile, cache, { spaces: 2 });
-    } catch (error) {
-      console.warn(`Cache write error for ${sourceFile}: ${error}`);
+    fs.ensureDirSync(this.directory);
+    for (const file of fs.readdirSync(this.directory)) {
+      if (LEGACY_FILE_PATTERN.test(file)) fs.removeSync(path.join(this.directory, file));
     }
   }
 
-  async clear(): Promise<void> {
-    if (this.enabled && await fs.pathExists(this.cacheDir)) {
-      await fs.emptyDir(this.cacheDir);
+  clear(): void {
+    if (this.enabled && fs.pathExistsSync(this.directory)) {
+      fs.emptyDirSync(this.directory);
     }
+    this.segments.clear();
+    this.changedLanguages.clear();
   }
 
-  async getStats(): Promise<{
-    totalCached: number;
-    cacheSize: number;
-  }> {
-    if (!this.enabled || !(await fs.pathExists(this.cacheDir))) {
-      return { totalCached: 0, cacheSize: 0 };
+  get(language: string, kind: string, text: string): string | undefined {
+    if (!this.enabled) return undefined;
+    const segments = this.load(language);
+    const key = this.createKey(language, kind, text);
+    const segment = segments.get(key);
+    if (!segment) return undefined;
+    if (segment.usedOn !== this.today) {
+      segments.set(key, { ...segment, usedOn: this.today });
+      this.changedLanguages.add(language);
     }
+    return segment.text;
+  }
 
-    const files = await fs.readdir(this.cacheDir);
-    let totalSize = 0;
+  set(language: string, kind: string, text: string, translation: string): void {
+    if (!this.enabled) return;
+    this.load(language).set(this.createKey(language, kind, text), { text: translation, usedOn: this.today });
+    this.changedLanguages.add(language);
+  }
 
-    for (const file of files) {
-      if (file.endsWith('.json')) {
-        const filePath = path.join(this.cacheDir, file);
-        const stats = await fs.stat(filePath);
-        totalSize += stats.size;
+  /** 途中で中断しても壊れたファイルが残らないよう、書き終えてから差し替える */
+  save(): void {
+    for (const language of this.changedLanguages) {
+      const recent = Array.from(this.load(language))
+        .filter(([, segment]) => this.today - segment.usedOn <= MAX_UNUSED_DAYS);
+      const file = this.getFilePath(language);
+      try {
+        fs.writeJsonSync(`${file}.tmp`, Object.fromEntries(recent));
+        fs.moveSync(`${file}.tmp`, file, { overwrite: true });
+      } catch (error) {
+        console.warn(`Cache write error for ${language}: ${error}`);
       }
     }
+    this.changedLanguages.clear();
+  }
 
-    return {
-      totalCached: files.filter(f => f.endsWith('.json')).length,
-      cacheSize: totalSize,
-    };
+  private load(language: string): Map<string, CachedSegment> {
+    const loaded = this.segments.get(language);
+    if (loaded) return loaded;
+
+    let segments = new Map<string, CachedSegment>();
+    const file = this.getFilePath(language);
+    try {
+      if (fs.pathExistsSync(file)) {
+        segments = new Map(Object.entries(fs.readJsonSync(file) as Record<string, CachedSegment>));
+      }
+    } catch (error) {
+      console.warn(`Cache read error for ${language}, starting with an empty cache: ${error}`);
+    }
+    this.segments.set(language, segments);
+    return segments;
+  }
+
+  private getFilePath(language: string): string {
+    return path.join(this.directory, `segments-${language}.json`);
+  }
+
+  /** 訳に影響する条件をまとめたキー。用語集は、文に含まれる用語だけを対象にする */
+  private createKey(language: string, kind: string, text: string): string {
+    const glossary = Object.entries(this.config.glossary?.[language] ?? {})
+      .filter(([term]) => text.includes(term))
+      .sort(([a], [b]) => (a < b ? -1 : 1));
+    const source = JSON.stringify([
+      CACHE_VERSION,
+      this.config.openaiModel || DEFAULT_MODEL,
+      this.config.sourceLanguage ?? null,
+      glossary,
+      kind,
+      text,
+    ]);
+    return crypto.createHash('sha256').update(source).digest('hex').slice(0, 32);
   }
 }

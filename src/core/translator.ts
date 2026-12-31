@@ -1,6 +1,7 @@
 import OpenAI from 'openai';
 import pLimit from 'p-limit';
 import { PageContext, TranslatorConfig } from '../types';
+import { SegmentCache } from '../utils/cache';
 import { DEFAULT_MODEL } from '../utils/config';
 import { describeLanguage } from '../utils/language';
 import { TokenUsage, calculateCost } from '../utils/pricing';
@@ -25,6 +26,8 @@ export interface TranslationOutcome {
   translations: Record<string, string>;
   /** 再試行しても訳を得られず、原文のままにしたテキスト */
   untranslated: string[];
+  /** キャッシュまたは用語集で済み、APIに送らなかった文の数 */
+  reusedCount: number;
   tokensUsed: number;
 }
 
@@ -68,6 +71,19 @@ const RESPONSE_FORMAT = {
   },
 };
 
+/** テキストごとの種類を決める。同じ文が本文にもあれば、タグを検証できるよう本文として扱う */
+export function collectKinds(mapping: Map<string, string>): Map<string, string> {
+  const kinds = new Map<string, string>();
+  for (const [key, text] of mapping.entries()) {
+    const kind = describeKind(key);
+    if (kind === BODY || !kinds.has(text)) kinds.set(text, kind);
+  }
+  return kinds;
+}
+
+const isRetryable = (error: any): boolean =>
+  !NON_RETRYABLE_STATUS.includes(error?.status) && error?.type !== 'insufficient_quota';
+
 /** 出力が上限に達して途中で切れたことを表す */
 class TruncatedOutputError extends Error {}
 
@@ -77,7 +93,7 @@ export class Translator {
   private usage: TokenUsage = { input: 0, cachedInput: 0, output: 0 };
   private retryBaseMs: number = 1000;
 
-  constructor(config: TranslatorConfig) {
+  constructor(config: TranslatorConfig, private readonly cache?: SegmentCache) {
     this.config = config;
 
     if (!config.openaiApiKey) {
@@ -116,7 +132,7 @@ export class Translator {
         }
 
         const message = error instanceof Error ? error.message : 'Unknown error';
-        if (attempt === MAX_ATTEMPTS || NON_RETRYABLE_STATUS.includes(error?.status)) {
+        if (attempt === MAX_ATTEMPTS || !isRetryable(error)) {
           throw new Error(`Failed to translate: ${message}`);
         }
         const waitTime = Math.min(this.retryBaseMs * 2 ** attempt, 10000);
@@ -226,18 +242,21 @@ ${this.buildGlossaryPrompt(job.targetLanguage)}${this.buildPagePrompt(job.page)}
     mapping: Map<string, string>,
     page: PageContext = {}
   ): Promise<TranslationOutcome> {
-    const uniqueTexts = Array.from(new Set(texts));
+    const job: TranslationJob = { targetLanguage, page, kinds: collectKinds(mapping), tokensUsed: 0 };
+    const glossary = this.config.glossary?.[targetLanguage];
     const translated = new Map<string, string>();
-    const job: TranslationJob = { targetLanguage, page, kinds: new Map(), tokensUsed: 0 };
-    for (const [key, text] of mapping.entries()) {
-      const kind = describeKind(key);
-      // 同じ文が本文にもあれば、タグを検証できるよう本文として扱う
-      if (kind === BODY || !job.kinds.has(text)) job.kinds.set(text, kind);
+    const pending: string[] = [];
+    for (const text of new Set(texts)) {
+      const known = glossary?.[text] || this.cache?.get(targetLanguage, job.kinds.get(text) ?? BODY, text);
+      if (known) translated.set(text, known);
+      else pending.push(text);
     }
 
+    const reusedCount = translated.size;
+
     const batches: string[][] = [];
-    for (let i = 0; i < uniqueTexts.length; i += BATCH_SIZE) {
-      batches.push(uniqueTexts.slice(i, i + BATCH_SIZE));
+    for (let i = 0; i < pending.length; i += BATCH_SIZE) {
+      batches.push(pending.slice(i, i + BATCH_SIZE));
     }
 
     // Process batches in parallel (up to 5 concurrent API calls)
@@ -246,23 +265,24 @@ ${this.buildGlossaryPrompt(job.targetLanguage)}${this.buildPagePrompt(job.page)}
       batches.map((batch) =>
         batchLimit(async () => {
           const part = await this.translateBatch(batch, job);
-          part.forEach((translation, text) => translated.set(text, translation));
+          part.forEach((translation, text) => {
+            translated.set(text, translation);
+            this.cache?.set(targetLanguage, job.kinds.get(text) ?? BODY, text, translation);
+          });
         })
       )
     );
 
     // Map back using original keys
-    // Apply glossary overrides directly for exact matches
-    const glossary = this.config.glossary?.[targetLanguage];
     const translations: Record<string, string> = {};
     const untranslated = new Set<string>();
     for (const [key, originalText] of mapping.entries()) {
-      const translation = glossary?.[originalText] || translated.get(originalText);
+      const translation = translated.get(originalText);
       if (!translation) untranslated.add(originalText);
       translations[key] = translation || originalText;
     }
 
-    return { translations, untranslated: Array.from(untranslated), tokensUsed: job.tokensUsed };
+    return { translations, untranslated: Array.from(untranslated), reusedCount, tokensUsed: job.tokensUsed };
   }
 
   private buildGlossaryPrompt(targetLanguage: string): string {

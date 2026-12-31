@@ -32,12 +32,6 @@ export interface PageContext {
   description?: string;
 }
 
-export interface TranslationCache {
-  hash: string;
-  translations: Record<string, string>;
-  timestamp: number;
-}
-
 export interface FileTranslationResult {
   source: string;
   target: string;
@@ -46,6 +40,7 @@ export interface FileTranslationResult {
   error?: string;
   tokensUsed?: number;
   untranslatedCount?: number;
+  reusedCount?: number;
 }
 
 export interface TranslationStats {

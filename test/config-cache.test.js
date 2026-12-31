@@ -4,7 +4,6 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { loadConfig, getModelWarning } = require('../dist/utils/config');
-const { CacheManager, cacheFingerprint } = require('../dist/utils/cache');
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'ast-'));
 const base = { sourceDir: 'a', outputDir: 'b', targetLanguages: ['en'] };
@@ -24,15 +23,3 @@ test('停止するモデルを警告する', () => {
   assert.equal(getModelWarning('gpt-6-luna'), null);
 });
 
-test('モデル・用語集が変わるとキャッシュを使わない', async () => {
-  const dir = tmp();
-  const make = config => new CacheManager(dir, true, lang => cacheFingerprint({ ...base, ...config }, lang));
-  await make({ openaiModel: 'm1' }).set('i.html', 'src', 'en', 'out');
-  const get = config => make(config).get('i.html', 'src', 'en');
-  assert.equal(await get({ openaiModel: 'm1' }), 'out');
-  assert.equal(await get({ openaiModel: 'm2' }), null);
-  assert.equal(await get({ openaiModel: 'm1', glossary: { en: { 甲: 'A' } } }), null);
-  assert.equal(await get({ openaiModel: 'm1', ignorePaths: ['booking/**'] }), null);
-  // 他言語の用語集や並列数の変更では無効にしない
-  assert.equal(await get({ openaiModel: 'm1', glossary: { fr: { 甲: 'A' } }, parallel: { limit: 9 } }), 'out');
-});

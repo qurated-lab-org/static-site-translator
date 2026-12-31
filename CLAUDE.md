@@ -46,8 +46,8 @@ ai-static-translator init  # Test as if installed globally
    - Glossary and context-aware translation
 
 3. **Cache Manager (`src/utils/cache.ts`)**
-   - MD5 hash-based change detection
-   - JSON file cache storage
+   - Sentence-level cache shared across pages
+   - One JSON file per target language
    - Cost optimization through caching
 
 ### Safety Mechanisms
