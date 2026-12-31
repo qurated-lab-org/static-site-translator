@@ -1,11 +1,12 @@
 import * as crypto from 'crypto';
+import { renameSync } from 'fs';
 import * as fs from 'fs-extra';
 import * as path from 'path';
 import { TranslatorConfig } from '../types';
 import { DEFAULT_MODEL } from './config';
 
 // プロンプトを変えて訳が変わるときに上げる
-const CACHE_VERSION = 5;
+const CACHE_VERSION = 6;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MAX_UNUSED_DAYS = 90;
 // 0.1.x がページ単位で保存していたファイル
@@ -50,10 +51,10 @@ export class SegmentCache {
     this.changedLanguages.clear();
   }
 
-  get(language: string, kind: string, text: string): string | undefined {
+  get(language: string, kind: string, text: string, sourceLanguage?: string): string | undefined {
     if (!this.enabled) return undefined;
     const segments = this.load(language);
-    const key = this.createKey(language, kind, text);
+    const key = this.createKey(language, kind, text, sourceLanguage);
     const segment = segments.get(key);
     if (!segment) return undefined;
     if (segment.usedOn !== this.today) {
@@ -63,9 +64,9 @@ export class SegmentCache {
     return segment.text;
   }
 
-  set(language: string, kind: string, text: string, translation: string): void {
+  set(language: string, kind: string, text: string, translation: string, sourceLanguage?: string): void {
     if (!this.enabled) return;
-    this.load(language).set(this.createKey(language, kind, text), { text: translation, usedOn: this.today });
+    this.load(language).set(this.createKey(language, kind, text, sourceLanguage), { text: translation, usedOn: this.today });
     this.changedLanguages.add(language);
   }
 
@@ -75,10 +76,13 @@ export class SegmentCache {
       const recent = Array.from(this.load(language))
         .filter(([, segment]) => this.today - segment.usedOn <= MAX_UNUSED_DAYS);
       const file = this.getFilePath(language);
+      const temporary = `${file}.${process.pid}.tmp`;
       try {
-        fs.writeJsonSync(`${file}.tmp`, Object.fromEntries(recent));
-        fs.moveSync(`${file}.tmp`, file, { overwrite: true });
+        fs.writeJsonSync(temporary, Object.fromEntries(recent));
+        // fs-extra の moveSync は既存のファイルを先に消すため、一度に差し替わる rename を使う
+        renameSync(temporary, file);
       } catch (error) {
+        fs.removeSync(temporary);
         console.warn(`Cache write error for ${language}: ${error}`);
       }
     }
@@ -107,14 +111,14 @@ export class SegmentCache {
   }
 
   /** 訳に影響する条件をまとめたキー。用語集は、文に含まれる用語だけを対象にする */
-  private createKey(language: string, kind: string, text: string): string {
+  private createKey(language: string, kind: string, text: string, sourceLanguage?: string): string {
     const glossary = Object.entries(this.config.glossary?.[language] ?? {})
       .filter(([term]) => text.includes(term))
       .sort(([a], [b]) => (a < b ? -1 : 1));
     const source = JSON.stringify([
       CACHE_VERSION,
       this.config.openaiModel || DEFAULT_MODEL,
-      this.config.sourceLanguage ?? null,
+      this.config.sourceLanguage ?? sourceLanguage ?? null,
       glossary,
       kind,
       text,

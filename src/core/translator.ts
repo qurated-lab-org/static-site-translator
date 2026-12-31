@@ -1,3 +1,4 @@
+import * as cheerio from 'cheerio';
 import OpenAI from 'openai';
 import pLimit from 'p-limit';
 import { PageContext, TranslatorConfig } from '../types';
@@ -92,8 +93,22 @@ export function toSourceText(original: string, kind: string, page: PageContext):
   return { original, kind, ...compact };
 }
 
+/** これから翻訳する文。同じ文を他のページが送信中なら request に、自分が送るなら resolve に値が入る */
+interface PendingText {
+  source: SourceText;
+  key: string;
+  request?: Promise<string | undefined>;
+  resolve?: (translation?: string) => void;
+}
+
 const isRetryable = (error: any): boolean =>
   !NON_RETRYABLE_STATUS.includes(error?.status) && error?.type !== 'insufficient_quota';
+
+/** 認証・権限・モデル名の誤りや残高切れは、どの文を送っても失敗する */
+const isFatal = (error: any): boolean =>
+  [401, 403, 404].includes(error?.status) || error?.type === 'insufficient_quota';
+
+const decodeHtml = (html: string): string => cheerio.load(html, null, false).root().text();
 
 /** 出力が上限に達して途中で切れたことを表す */
 class TruncatedOutputError extends Error {}
@@ -103,6 +118,10 @@ export class Translator {
   private config: TranslatorConfig;
   private usage: TokenUsage = { input: 0, cachedInput: 0, output: 0 };
   private retryBaseMs: number = 1000;
+  /** 続けても成功しないエラー。以降のページでは送信せず、同じ理由で失敗させる */
+  private fatalError: Error | undefined;
+  /** この実行で送った文の訳。並行するページが同じ文を二重に送らず、訳もそろうようにする */
+  private readonly requested = new Map<string, Promise<string | undefined>>();
 
   constructor(config: TranslatorConfig, private readonly cache?: SegmentCache) {
     this.config = config;
@@ -118,7 +137,7 @@ export class Translator {
     });
   }
 
-  /** 得られた訳だけを返す。戻り値に無いテキストは翻訳できなかったもの */
+  /** 得られた訳だけを、タグを番号にしたままの形で返す。戻り値に無いテキストは翻訳できなかったもの */
   async translateBatch(
     texts: string[],
     job: TranslationJob
@@ -128,6 +147,7 @@ export class Translator {
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
       const pending = texts.filter(text => !result.has(text));
       if (pending.length === 0) break;
+      if (this.fatalError) throw this.fatalError;
 
       try {
         const received = await this.requestTranslations(pending, job);
@@ -144,7 +164,9 @@ export class Translator {
 
         const message = error instanceof Error ? error.message : 'Unknown error';
         if (attempt === MAX_ATTEMPTS || !isRetryable(error)) {
-          throw new Error(`Failed to translate: ${message}`);
+          const failure = new Error(`Failed to translate: ${message}`);
+          if (isFatal(error)) this.fatalError = failure;
+          throw failure;
         }
         const waitTime = Math.min(this.retryBaseMs * 2 ** attempt, 10000);
         console.warn(`Translation failed (attempt ${attempt}/${MAX_ATTEMPTS}): ${message}. Retrying in ${waitTime}ms...`);
@@ -194,13 +216,15 @@ export class Translator {
     }
 
     const parsed = JSON.parse(choice?.message?.content || '{}') as { translations?: TranslationItem[] };
+    const received = parsed.translations ?? [];
     const result = new Map<string, string>();
-    for (const { id, text } of parsed.translations ?? []) {
+    for (const { id, text } of received) {
+      // 同じidが複数あると、どれが正しい訳か分からない
+      if (received.filter(item => item.id === id).length > 1) continue;
       const source = sources[id];
       if (!source || !text) continue;
       if (source.kind === BODY && !hasSameMarkup(text, source.text)) continue;
-      result.set(source.original, restoreMarkup(text, source.tags));
-      this.cache?.set(job.targetLanguage, source.kind, source.text, text);
+      result.set(source.original, text);
     }
     return result;
   }
@@ -215,9 +239,8 @@ export class Translator {
 
   private buildSystemPrompt(job: TranslationJob): string {
     const target = describeLanguage(job.targetLanguage);
-    const source = this.config.sourceLanguage
-      ? `from ${describeLanguage(this.config.sourceLanguage)} `
-      : '';
+    const sourceLanguage = this.config.sourceLanguage ?? job.page.sourceLanguage;
+    const source = sourceLanguage ? `from ${describeLanguage(sourceLanguage)} ` : '';
 
     return `You are a professional translator localizing a website ${source}into ${target}.
 
@@ -244,6 +267,39 @@ export class Translator {
 ${this.buildGlossaryPrompt(job.targetLanguage)}${this.buildPagePrompt(job.page)}`;
   }
 
+  private async translatePending(items: PendingText[], job: TranslationJob, translated: Map<string, string>): Promise<void> {
+    const batches: PendingText[][] = [];
+    for (let i = 0; i < items.length; i += BATCH_SIZE) {
+      batches.push(items.slice(i, i + BATCH_SIZE));
+    }
+
+    // Process batches in parallel (up to 5 concurrent API calls)
+    const batchLimit = pLimit(5);
+    const outcomes = await Promise.allSettled(
+      batches.map(batch =>
+        batchLimit(async () => {
+          let part = new Map<string, string>();
+          try {
+            part = await this.translateBatch(batch.map(({ source }) => source.original), job);
+          } finally {
+            for (const { source, key, resolve } of batch) {
+              const translation = part.get(source.original);
+              if (translation) {
+                translated.set(source.original, restoreMarkup(translation, source.tags));
+                this.cache?.set(job.targetLanguage, source.kind, source.text, translation, job.page.sourceLanguage);
+              } else {
+                this.requested.delete(key);
+              }
+              resolve?.(translation);
+            }
+          }
+        })
+      )
+    );
+    const failure = outcomes.find(outcome => outcome.status === 'rejected');
+    if (failure) throw failure.reason;
+  }
+
   async translateTexts(
     texts: string[],
     targetLanguage: string,
@@ -253,32 +309,39 @@ ${this.buildGlossaryPrompt(job.targetLanguage)}${this.buildPagePrompt(job.page)}
     const job: TranslationJob = { targetLanguage, page, kinds: collectKinds(mapping), tokensUsed: 0 };
     const glossary = this.config.glossary?.[targetLanguage];
     const translated = new Map<string, string>();
-    const pending: string[] = [];
+    const own: PendingText[] = [];
+    const waiting: PendingText[] = [];
     for (const text of new Set(texts)) {
       const source = toSourceText(text, job.kinds.get(text) ?? BODY, page);
-      const cached = this.cache?.get(targetLanguage, source.kind, source.text);
+      const cached = this.cache?.get(targetLanguage, source.kind, source.text, page.sourceLanguage);
       const known = glossary?.[text] || (cached && restoreMarkup(cached, source.tags));
-      if (known) translated.set(text, known);
-      else pending.push(text);
+      if (known) {
+        translated.set(text, known);
+        continue;
+      }
+      const key = JSON.stringify([targetLanguage, page.sourceLanguage, source.kind, source.text]);
+      const request = this.requested.get(key);
+      if (request) {
+        waiting.push({ source, key, request });
+        continue;
+      }
+      let resolve: (translation?: string) => void = () => {};
+      this.requested.set(key, new Promise(done => { resolve = done; }));
+      own.push({ source, key, resolve });
     }
 
-    const reusedCount = translated.size;
+    await this.translatePending(own, job, translated);
 
-    const batches: string[][] = [];
-    for (let i = 0; i < pending.length; i += BATCH_SIZE) {
-      batches.push(pending.slice(i, i + BATCH_SIZE));
+    // 他のページが送った文は、その結果を使う。得られなかった分だけ自分で翻訳する
+    const failed: PendingText[] = [];
+    for (const item of waiting) {
+      const translation = await item.request;
+      if (translation) translated.set(item.source.original, restoreMarkup(translation, item.source.tags));
+      else failed.push(item);
     }
+    await this.translatePending(failed, job, translated);
 
-    // Process batches in parallel (up to 5 concurrent API calls)
-    const batchLimit = pLimit(5);
-    await Promise.all(
-      batches.map((batch) =>
-        batchLimit(async () => {
-          const part = await this.translateBatch(batch, job);
-          part.forEach((translation, text) => translated.set(text, translation));
-        })
-      )
-    );
+    const sentCount = own.length + failed.length;
 
     // Map back using original keys
     const translations: Record<string, string> = {};
@@ -286,10 +349,14 @@ ${this.buildGlossaryPrompt(job.targetLanguage)}${this.buildPagePrompt(job.page)}
     for (const [key, originalText] of mapping.entries()) {
       const translation = translated.get(originalText);
       if (!translation) untranslated.add(originalText);
-      translations[key] = translation || originalText;
+      // 本文と同じ文は本文（HTML）として訳しているので、題名や属性に使うときは素の文字に戻す
+      // 原文にタグや実体参照がある場合は、もともとHTMLとして書かれているので変えない（JSON-LDの <br> など）
+      const isHtmlForPlainText = describeKind(key) !== BODY && job.kinds.get(originalText) === BODY
+        && !/<[a-zA-Z/!]|&#?\w+;/.test(originalText);
+      translations[key] = translation && isHtmlForPlainText ? decodeHtml(translation) : translation || originalText;
     }
 
-    return { translations, untranslated: Array.from(untranslated), reusedCount, tokensUsed: job.tokensUsed };
+    return { translations, untranslated: Array.from(untranslated), reusedCount: job.kinds.size - sentCount, tokensUsed: job.tokensUsed };
   }
 
   private buildGlossaryPrompt(targetLanguage: string): string {

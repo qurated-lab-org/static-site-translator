@@ -1,12 +1,14 @@
 import * as cheerio from 'cheerio';
+import { randomBytes } from 'crypto';
 import { minimatch } from 'minimatch';
 import { PageContext, TranslatorConfig } from '../types';
 import { BlockExtractor, applyBlockTranslations, hasLetters } from './block-extractor';
 import { mapJsonLdTexts, serializeJsonLd } from './json-ld';
+import { rebaseRelativeUrls } from './relative-urls';
 import { detectLanguage, isSameLanguage } from '../utils/language';
 
 const TRANSLATABLE_ATTRIBUTES = [
-  { name: 'alt', selector: 'img[alt]' },
+  { name: 'alt', selector: 'img[alt],area[alt],input[type="image"][alt]' },
   { name: 'title', selector: '[title]' },
   { name: 'placeholder', selector: '[placeholder]' },
   { name: 'aria-label', selector: '[aria-label]' },
@@ -17,12 +19,16 @@ export class HtmlProcessor {
   private config: TranslatorConfig;
   private placeholderMap: Map<string, string>;
   private placeholderIndex: number;
+  // 原文に同じ文字列のコメントがあっても区別できるよう、毎回変える
+  private readonly placeholderPrefix = `__SKIP_PLACEHOLDER_${randomBytes(8).toString('hex')}_`;
   // RSC payload strings to translate: key -> original text
   private rscStrings: Map<string, string>;
   // Dynamic translation texts: original -> key
   private dynamicTexts: Map<string, string>;
   // 処理中のページの原文の言語（設定が無ければHTMLから判定）
-  private pageSourceLanguage: string;
+  private pageSourceLanguage: string | undefined;
+  // <html data-no-translate> のページは、元のHTMLをそのまま出力する
+  private excludedPage: string | undefined;
 
   constructor(config: TranslatorConfig) {
     this.config = config;
@@ -30,12 +36,12 @@ export class HtmlProcessor {
     this.placeholderIndex = 0;
     this.rscStrings = new Map();
     this.dynamicTexts = new Map();
-    this.pageSourceLanguage = config.sourceLanguage || 'ja';
+    this.pageSourceLanguage = config.sourceLanguage;
   }
 
   private createPlaceholder(content: string): string {
     // コメントなら <head> や <table> の中でも、再パース時に位置が動かない
-    const placeholder = `<!--__SKIP_PLACEHOLDER_${this.placeholderIndex++}__-->`;
+    const placeholder = `<!--${this.placeholderPrefix}${this.placeholderIndex++}__-->`;
     this.placeholderMap.set(placeholder, content);
     return placeholder;
   }
@@ -53,7 +59,7 @@ export class HtmlProcessor {
 
   // 保護した要素の中に別の保護要素が入れ子になる場合があるため、再帰的に復元する
   private restorePlaceholders(content: string): string {
-    return content.replace(/<!--__SKIP_PLACEHOLDER_\d+__-->/g, placeholder => {
+    return content.replace(/<!--__SKIP_PLACEHOLDER_\w+-->/g, placeholder => {
       const original = this.placeholderMap.get(placeholder);
       return original === undefined ? placeholder : this.restorePlaceholders(original);
     });
@@ -61,7 +67,7 @@ export class HtmlProcessor {
 
   // ソース言語がCJK系かどうか（RSCペイロード処理の要否判定に使用）
   private get isCjkSource(): boolean {
-    const src = this.config.sourceLanguage || 'ja';
+    const src = (this.config.sourceLanguage || 'ja').split('-')[0] ?? '';
     return ['ja', 'zh', 'ko'].includes(src);
   }
 
@@ -178,13 +184,20 @@ export class HtmlProcessor {
   private protectNoTranslateElements($: cheerio.CheerioAPI): void {
     $('[data-no-translate]').each((_, elem) => {
       const $elem = $(elem);
+      // 文書の骨組みを置き換えると、再パース時に補われて二重になるため、中身だけを保護する。
+      // <head> の canonical と hreflang は更新が必要なので、文章の抽出だけを後で取り消す
+      if ($elem.is('head')) return;
+      if ($elem.is('body')) {
+        $elem.html(this.createPlaceholder($elem.html() ?? ''));
+        return;
+      }
       const outerHtml = $.html($elem);
       const placeholder = this.createPlaceholder(outerHtml);
       $elem.replaceWith(placeholder);
     });
   }
 
-  async extractTranslatableContent(html: string): Promise<{
+  async extractTranslatableContent(html: string, pagePath: string): Promise<{
     translatable: string[];
     mapping: Map<string, string>;
     processedHtml: string;
@@ -202,6 +215,19 @@ export class HtmlProcessor {
     this.pageSourceLanguage = this.config.sourceLanguage
       || detectLanguage($('html').attr('lang'), $('body').clone().find('script,style').remove().end().text());
 
+    this.excludedPage = $('html').is('[data-no-translate]') ? html : undefined;
+    if (this.excludedPage !== undefined) {
+      return { translatable, mapping, processedHtml: html, page: {} };
+    }
+
+    // スクリプトやアイコンを保護する前に、その中の参照も含めて直す
+    rebaseRelativeUrls($, {
+      pagePath,
+      siteRoot: this.baseUrl ? new URL(this.baseUrl).pathname.replace(/\/$/, '') : '',
+      siteOrigin: this.baseUrl ? new URL(this.baseUrl).origin : undefined,
+      isTranslatedPage: sitePath => this.isRewritablePath(sitePath),
+    });
+
     // Must run before scripts are protected
     this.extractJsonLd($, translatable, mapping);
 
@@ -213,7 +239,7 @@ export class HtmlProcessor {
         if ($elem.attr('data-json-ld') !== undefined) return;
         const content = $elem.html() || '';
         // RSC payload scripts need special handling - mark them but don't protect yet
-        if (content.includes('self.__next_f.push')) {
+        if (content.includes('self.__next_f.push') && $elem.closest('[data-no-translate]').length === 0) {
           $elem.attr('data-rsc-payload', 'true');
           return; // skip placeholder for now
         }
@@ -325,6 +351,13 @@ export class HtmlProcessor {
       mapping.set(key, twitterImageAlt);
     }
 
+    if ($('head').is('[data-no-translate]')) {
+      for (const key of Array.from(mapping.keys())) {
+        if (/^__(TITLE|META|OG|TWITTER)_/.test(key)) mapping.delete(key);
+      }
+      translatable.splice(0, translatable.length, ...mapping.values());
+    }
+
     this.extractAttributes($, translatable, mapping);
 
     new BlockExtractor($, this.placeholderMap, html => {
@@ -342,10 +375,17 @@ export class HtmlProcessor {
     // Extract texts from data-translate-dynamic elements for runtime translation map
     this.extractDynamicTranslations($, translatable, mapping);
 
+    const page: PageContext = {
+      title,
+      description: metaDescription,
+      sourceLanguage: this.pageSourceLanguage,
+      placeholders: this.collectPlaceholderTexts($),
+    };
+
     // Return processed HTML with placeholders
     const processedHtml = $.html();
 
-    return { translatable, mapping, processedHtml, page: { title, description: metaDescription, placeholders: this.collectPlaceholderTexts($) } };
+    return { translatable, mapping, processedHtml, page };
   }
 
   /** 翻訳する文字列を登録し、適用時に見分けられるよう <script> に印を付ける */
@@ -387,13 +427,22 @@ export class HtmlProcessor {
     for (const { name, selector } of TRANSLATABLE_ATTRIBUTES) {
       $(selector).each((_, elem) => {
         const value = $(elem).attr(name) ?? '';
-        if (!hasLetters(value)) return;
+        if (!hasLetters(value) || $(elem).closest('[data-no-translate]').length > 0) return;
         const key = `__ATTR_${translatable.length}__`;
         translatable.push(value);
         mapping.set(key, value);
         $(elem).attr(`data-translate-attr-${name}`, key);
       });
     }
+
+    $('textarea').each((_, elem) => {
+      const text = $(elem).text();
+      if (!hasLetters(text)) return;
+      const key = `__ATTR_${translatable.length}__`;
+      translatable.push(text);
+      mapping.set(key, text);
+      $(elem).attr('data-translate-textarea', key);
+    });
   }
 
   private applyAttributes($: cheerio.CheerioAPI, translations: Record<string, string>): void {
@@ -405,6 +454,12 @@ export class HtmlProcessor {
         $(elem).removeAttr(marker);
       });
     }
+
+    $('[data-translate-textarea]').each((_, elem) => {
+      const translation = translations[$(elem).attr('data-translate-textarea') ?? ''];
+      if (translation) $(elem).text(translation);
+      $(elem).removeAttr('data-translate-textarea');
+    });
   }
 
   async applyTranslations(
@@ -413,6 +468,8 @@ export class HtmlProcessor {
     targetLanguage: string,
     pagePath: string
   ): Promise<string> {
+    if (this.excludedPage !== undefined) return this.excludedPage;
+
     const $ = cheerio.load(processedHtml, { decodeEntities: false } as any);
 
     // Apply title translation
@@ -755,20 +812,21 @@ export class HtmlProcessor {
 
   private rewriteInternalLinks($: cheerio.CheerioAPI, targetLanguage: string): void {
     const prefix = `/${targetLanguage}`;
+    const { baseUrl } = this;
 
     // Rewrite href attributes on <a> tags
-    $('a[href]').each((_, elem) => {
+    $('a[href],area[href]').each((_, elem) => {
       const $elem = $(elem);
       const href = $elem.attr('href') || '';
 
-      if (this.isRewritablePath(href)) {
-        $elem.attr('href', prefix + href);
-      }
+      $elem.attr('href', this.localizeHref(href, prefix));
     });
 
     // Rewrite og:url meta tag
     const ogUrl = $('meta[property="og:url"]').attr('content');
-    if (ogUrl) {
+    if (ogUrl && baseUrl && URL.canParse(ogUrl) && new URL(ogUrl).origin === new URL(baseUrl).origin) {
+      $('meta[property="og:url"]').attr('content', this.localizeHref(ogUrl, prefix));
+    } else if (ogUrl) {
       try {
         const url = new URL(ogUrl);
         if (url.pathname !== prefix && !url.pathname.startsWith(`${prefix}/`)) {
@@ -781,6 +839,31 @@ export class HtmlProcessor {
     }
   }
 
+  /** 自サイトのページへのリンクなら、サイトの起点の直後に言語プレフィックスを入れる */
+  private localizeHref(href: string, prefix: string): string {
+    const { baseUrl } = this;
+    if (!baseUrl) return this.isRewritablePath(href) ? prefix + href : href;
+
+    const base = new URL(baseUrl);
+    const basePath = base.pathname.replace(/\/$/, '');
+    let path = href;
+    let root = basePath;
+    if (/^(https?:)?\/\//i.test(href)) {
+      // 既定のポート番号や大文字小文字など、表記の違いをそろえて比べる
+      if (!URL.canParse(href, base)) return href;
+      const url = new URL(href, base);
+      if (url.origin !== base.origin) return href;
+      path = `${url.pathname}${url.search}${url.hash}`;
+      root = `${base.origin}${basePath}`;
+    }
+    // サブフォルダで公開しているとき、その外へのリンクは別のサイトとみなす
+    if (!path.startsWith(basePath) || !/^([/?#]|$)/.test(path.slice(basePath.length))) return href;
+    const rest = path.slice(basePath.length);
+    if (basePath === '' && !rest.startsWith('/')) return href;
+    const sitePath = rest.startsWith('/') ? rest : `/${rest}`;
+    return this.isRewritablePath(sitePath) ? `${root}${prefix}${sitePath}` : href;
+  }
+
   /** ページへの内部リンクだけを対象にし、PDFなどのファイル・言語別URL・翻訳対象外のページは除く */
   private isRewritablePath(href: string): boolean {
     if (!href.startsWith('/') || href.startsWith('//')) return false;
@@ -789,20 +872,27 @@ export class HtmlProcessor {
     if (segments[1] === 'assets') return false;
     if (this.config.targetLanguages.includes(segments[1] ?? '')) return false;
     const extension = segments[segments.length - 1]?.match(/\.([a-z0-9]*[a-z][a-z0-9]*)$/i)?.[1];
-    if (extension && !/^html?$/i.test(extension)) return false;
+    // 翻訳するのは .html だけ（translate コマンドの収集条件と同じ）
+    if (extension && extension !== 'html') return false;
     return !this.isIgnoredPage(pathname);
   }
 
   /** ignorePathsで翻訳対象から外したページは、言語別のURLに存在しない */
   private isIgnoredPage(pathname: string): boolean {
-    const page = pathname.replace(/^\/|\/$/g, '');
+    // ignorePaths はファイル名と照合するので、URLのエンコードを戻す
+    let page = pathname.replace(/^\/|\/$/g, '');
+    try {
+      page = decodeURI(page);
+    } catch {
+      // デコードできない % はそのまま扱う
+    }
     const candidates = [page, `${page}.html`, page ? `${page}/index.html` : 'index.html'];
     return (this.config.ignorePaths ?? []).some(pattern =>
       candidates.some(candidate => minimatch(candidate, pattern, { dot: true })));
   }
 
   private isSourceLanguage(language: string): boolean {
-    return isSameLanguage(language, this.pageSourceLanguage);
+    return this.pageSourceLanguage !== undefined && isSameLanguage(language, this.pageSourceLanguage);
   }
 
   private get baseUrl(): string {
@@ -850,11 +940,14 @@ export class HtmlProcessor {
       console.warn('⚠️  seo.baseUrl is not configured. Hreflang tags will use relative paths, which may not be ideal for SEO.');
     }
 
+    // 原文の言語が分からないときは、誤った言語を示さず x-default だけにする
     const source = this.pageSourceLanguage;
-    const languages = [source, ...this.config.targetLanguages.filter(lang => !this.isSourceLanguage(lang))];
+    const languages = this.config.targetLanguages.filter(lang => !this.isSourceLanguage(lang));
+    const sourceUrl = `${this.baseUrl}/${sitePath}`;
     const links = [
+      ...(source ? [[source, sourceUrl]] : []),
       ...languages.map(lang => [lang, this.getPageUrl(lang, sitePath)]),
-      ['x-default', this.getPageUrl(source, sitePath)],
+      ['x-default', sourceUrl],
     ];
 
     for (const [hreflang, href] of links) {

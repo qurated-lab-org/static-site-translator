@@ -7,7 +7,7 @@ const body = async (html, options) =>
   (await processPage(wrap(html), options)).match(/<body>([\s\S]*)<\/body>/)[1];
 const extract = async html => {
   const p = new HtmlProcessor({ sourceDir: '.', outputDir: 'o', targetLanguages: ['en'], sourceLanguage: 'ja' });
-  return p.extractTranslatableContent(html);
+  return p.extractTranslatableContent(html, 'index.html');
 };
 
 test('div・span・section直下の文を翻訳する', async () => {
@@ -46,8 +46,8 @@ test('前後の空白を保つ', async () => {
 
 test('属性を翻訳し、翻訳ブロック内の画像altも訳す', async () => {
   assert.equal(
-    await body('<p>文<img src="a.png" alt="代替"></p><button aria-label="閉じる">×</button><input type="submit" value="送信"><input type="hidden" value="秘密"><input placeholder="名前" title="説明">'),
-    '<p>TR<img src="a.png" alt="TR"></p><button aria-label="TR">×</button><input type="submit" value="TR"><input type="hidden" value="秘密"><input placeholder="TR" title="TR">');
+    await body('<p>文<img src="/a.png" alt="代替"></p><button aria-label="閉じる">×</button><input type="submit" value="送信"><input type="hidden" value="秘密"><input placeholder="名前" title="説明">'),
+    '<p>TR<img src="/a.png" alt="TR"></p><button aria-label="TR">×</button><input type="submit" value="TR"><input type="hidden" value="秘密"><input placeholder="TR" title="TR">');
 });
 
 test('JSON-LDは文章の項目だけを翻訳する', async () => {
