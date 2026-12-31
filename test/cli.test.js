@@ -50,7 +50,7 @@ test('すべて成功すれば終了コード0', async () => {
 
 test('一部のページが失敗すると、残りを処理したうえで終了コード1', async () => {
   const { code, exists } = await runCli([], items =>
-    (items[0].text === '失敗' ? { status: 401, json: { error: { message: 'bad key' } } } : translated(items)));
+    (items[0].text === '失敗' ? { status: 400, json: { error: { message: 'bad request' } } } : translated(items)));
   assert.equal(code, 1);
   assert.ok(exists('out/en/ok.html'));
   assert.ok(exists('out/translation-report.json'));

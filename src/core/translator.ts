@@ -1,3 +1,4 @@
+import * as cheerio from 'cheerio';
 import OpenAI from 'openai';
 import pLimit from 'p-limit';
 import { PageContext, TranslatorConfig } from '../types';
@@ -103,6 +104,12 @@ interface PendingText {
 const isRetryable = (error: any): boolean =>
   !NON_RETRYABLE_STATUS.includes(error?.status) && error?.type !== 'insufficient_quota';
 
+/** 認証・権限・モデル名の誤りや残高切れは、どの文を送っても失敗する */
+const isFatal = (error: any): boolean =>
+  [401, 403, 404].includes(error?.status) || error?.type === 'insufficient_quota';
+
+const decodeHtml = (html: string): string => cheerio.load(html, null, false).root().text();
+
 /** 出力が上限に達して途中で切れたことを表す */
 class TruncatedOutputError extends Error {}
 
@@ -111,6 +118,8 @@ export class Translator {
   private config: TranslatorConfig;
   private usage: TokenUsage = { input: 0, cachedInput: 0, output: 0 };
   private retryBaseMs: number = 1000;
+  /** 続けても成功しないエラー。以降のページでは送信せず、同じ理由で失敗させる */
+  private fatalError: Error | undefined;
   /** この実行で送った文の訳。並行するページが同じ文を二重に送らず、訳もそろうようにする */
   private readonly requested = new Map<string, Promise<string | undefined>>();
 
@@ -138,6 +147,7 @@ export class Translator {
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
       const pending = texts.filter(text => !result.has(text));
       if (pending.length === 0) break;
+      if (this.fatalError) throw this.fatalError;
 
       try {
         const received = await this.requestTranslations(pending, job);
@@ -154,7 +164,9 @@ export class Translator {
 
         const message = error instanceof Error ? error.message : 'Unknown error';
         if (attempt === MAX_ATTEMPTS || !isRetryable(error)) {
-          throw new Error(`Failed to translate: ${message}`);
+          const failure = new Error(`Failed to translate: ${message}`);
+          if (isFatal(error)) this.fatalError = failure;
+          throw failure;
         }
         const waitTime = Math.min(this.retryBaseMs * 2 ** attempt, 10000);
         console.warn(`Translation failed (attempt ${attempt}/${MAX_ATTEMPTS}): ${message}. Retrying in ${waitTime}ms...`);
@@ -337,7 +349,9 @@ ${this.buildGlossaryPrompt(job.targetLanguage)}${this.buildPagePrompt(job.page)}
     for (const [key, originalText] of mapping.entries()) {
       const translation = translated.get(originalText);
       if (!translation) untranslated.add(originalText);
-      translations[key] = translation || originalText;
+      // 本文と同じ文は本文（HTML）として訳しているので、題名や属性に使うときは素の文字に戻す
+      const isHtmlForPlainText = describeKind(key) !== BODY && job.kinds.get(originalText) === BODY;
+      translations[key] = translation && isHtmlForPlainText ? decodeHtml(translation) : translation || originalText;
     }
 
     return { translations, untranslated: Array.from(untranslated), reusedCount: job.kinds.size - sentCount, tokensUsed: job.tokensUsed };

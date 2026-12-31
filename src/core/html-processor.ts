@@ -224,6 +224,7 @@ export class HtmlProcessor {
     rebaseRelativeUrls($, {
       pagePath,
       siteRoot: this.baseUrl ? new URL(this.baseUrl).pathname.replace(/\/$/, '') : '',
+      siteOrigin: this.baseUrl ? new URL(this.baseUrl).origin : undefined,
       isTranslatedPage: sitePath => this.isRewritablePath(sitePath),
     });
 
@@ -871,7 +872,8 @@ export class HtmlProcessor {
     if (segments[1] === 'assets') return false;
     if (this.config.targetLanguages.includes(segments[1] ?? '')) return false;
     const extension = segments[segments.length - 1]?.match(/\.([a-z0-9]*[a-z][a-z0-9]*)$/i)?.[1];
-    if (extension && !/^html?$/i.test(extension)) return false;
+    // 翻訳するのは .html だけ（translate コマンドの収集条件と同じ）
+    if (extension && extension !== 'html') return false;
     return !this.isIgnoredPage(pathname);
   }
 

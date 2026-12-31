@@ -23,6 +23,8 @@ export interface SiteContext {
   pagePath: string;
   /** サイトがサブフォルダで公開されているときの、その場所（例: /site）。直下なら空 */
   siteRoot: string;
+  /** サイトのオリジン（例: https://example.com）。設定が無ければ undefined */
+  siteOrigin?: string;
   /** サイト直下から見たパス（例: /about/）に、翻訳版があるか */
   isTranslatedPage: (sitePath: string) => boolean;
 }
@@ -54,6 +56,8 @@ export function rebaseRelativeUrls($: cheerio.CheerioAPI, site: SiteContext): vo
     const pageUrl = new URL(`http://site${site.siteRoot}/${encodeURI(site.pagePath.replace(/\\/g, '/'))}`);
     if (!URL.canParse(base, pageUrl)) return;
     const baseUrl = new URL(base, pageUrl);
+    // 外部サイトを基準にしたページでは、相対パスはすべて外部を指す
+    if (site.siteOrigin && baseUrl.origin !== pageUrl.origin && baseUrl.origin !== site.siteOrigin) return;
     PAGE_LINKS.forEach(([selector, name]) => update(selector, name, url => {
       if (!splitRelativeUrl(url)) return url;
       const resolved = new URL(url.trim(), baseUrl);
