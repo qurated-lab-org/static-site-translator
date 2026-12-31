@@ -28,7 +28,8 @@ async function runCli(args, respond, prepare = () => {}) {
     });
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const env = { ...process.env, OPENAI_API_KEY: 'dummy', OPENAI_BASE_URL: `http://127.0.0.1:${server.address().port}/v1` };
+  // ターミナルから実行すると出力に色の制御文字が入り、文字列を照合できなくなるため、色を止める
+  const env = { ...process.env, FORCE_COLOR: '0', OPENAI_API_KEY: 'dummy', OPENAI_BASE_URL: `http://127.0.0.1:${server.address().port}/v1` };
   const child = spawn(process.execPath, [CLI, 'translate', ...args], { cwd: dir, env });
   let output = '';
   child.stdout.on('data', d => { output += d; });
