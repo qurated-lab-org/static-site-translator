@@ -32,6 +32,7 @@ test('モデル・用語集が変わるとキャッシュを使わない', async
   assert.equal(await get({ openaiModel: 'm1' }), 'out');
   assert.equal(await get({ openaiModel: 'm2' }), null);
   assert.equal(await get({ openaiModel: 'm1', glossary: { en: { 甲: 'A' } } }), null);
+  assert.equal(await get({ openaiModel: 'm1', ignorePaths: ['booking/**'] }), null);
   // 他言語の用語集や並列数の変更では無効にしない
   assert.equal(await get({ openaiModel: 'm1', glossary: { fr: { 甲: 'A' } }, parallel: { limit: 9 } }), 'out');
 });

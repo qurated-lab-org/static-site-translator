@@ -89,3 +89,12 @@ test('sourceLanguage未設定ならHTMLから原文の言語を判定する', as
   assert.equal(alternates(ja).ja, 'https://ex.com/');
   assert.ok(ja.includes('href="/en/x/"'));
 });
+
+test('翻訳対象外のページへのリンクには言語プレフィックスを付けない', async () => {
+  const config = { ignorePaths: ['booking/**', '**/admin/**', 'legal.html'] };
+  const hrefs = ['/booking/', '/booking/new?x=1', '/shop/admin/a.html', '/legal', '/legal.html', '/bookings/', '/about/'];
+  const out = await processPage(wrap(hrefs.map(h => `<a href="${h}">文</a>`).join('')), { config });
+  const $ = cheerio.load(out);
+  assert.deepEqual($('a').map((_, e) => $(e).attr('href')).get(),
+    ['/booking/', '/booking/new?x=1', '/shop/admin/a.html', '/legal', '/legal.html', '/en/bookings/', '/en/about/']);
+});

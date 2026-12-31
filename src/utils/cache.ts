@@ -14,6 +14,7 @@ export function cacheFingerprint(config: TranslatorConfig, language: string): st
     config.sourceLanguage,
     config.targetLanguages,
     config.glossary?.[language],
+    config.ignorePaths,
     config.seo,
     config.safety,
   ]);

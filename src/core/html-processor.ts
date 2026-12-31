@@ -1,4 +1,5 @@
 import * as cheerio from 'cheerio';
+import { minimatch } from 'minimatch';
 import { PageContext, TranslatorConfig } from '../types';
 import { BlockExtractor, applyBlockTranslations, hasLetters } from './block-extractor';
 import { mapJsonLdTexts, serializeJsonLd } from './json-ld';
@@ -769,7 +770,7 @@ export class HtmlProcessor {
     }
   }
 
-  /** ページへの内部リンクだけを対象にし、PDFなどのファイルや言語別URLは除く */
+  /** ページへの内部リンクだけを対象にし、PDFなどのファイル・言語別URL・翻訳対象外のページは除く */
   private isRewritablePath(href: string): boolean {
     if (!href.startsWith('/') || href.startsWith('//')) return false;
     const pathname = href.split(/[?#]/)[0] ?? '';
@@ -777,7 +778,16 @@ export class HtmlProcessor {
     if (segments[1] === 'assets') return false;
     if (this.config.targetLanguages.includes(segments[1] ?? '')) return false;
     const extension = segments[segments.length - 1]?.match(/\.([a-z0-9]*[a-z][a-z0-9]*)$/i)?.[1];
-    return !extension || /^html?$/i.test(extension);
+    if (extension && !/^html?$/i.test(extension)) return false;
+    return !this.isIgnoredPage(pathname);
+  }
+
+  /** ignorePathsで翻訳対象から外したページは、言語別のURLに存在しない */
+  private isIgnoredPage(pathname: string): boolean {
+    const page = pathname.replace(/^\/|\/$/g, '');
+    const candidates = [page, `${page}.html`, page ? `${page}/index.html` : 'index.html'];
+    return (this.config.ignorePaths ?? []).some(pattern =>
+      candidates.some(candidate => minimatch(candidate, pattern, { dot: true })));
   }
 
   private isSourceLanguage(language: string): boolean {
